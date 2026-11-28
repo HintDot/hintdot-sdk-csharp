@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The engine-free core of every HintDot C# SDK: queue, sending, sessions, consent and errors. The
+    Unity package (HintDot/hintdot-sdk-unity) ships this assembly as a precompiled DLL, so it keeps
+    the API surface (netstandard2.1) and the C# version (9) Unity accepts.
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>HintDot.Core</AssemblyName>
+    <RootNamespace>HintDotSdk.Core</RootNamespace>
+    <Version>0.4.0</Version>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- A portable PDB next to the DLL: Unity's debugger and stack traces read it. -->
+    <DebugType>portable</DebugType>
+    <Deterministic>true</Deterministic>
+    <!--
+      Source paths in the DLL and PDB become /_/ instead of the folder the build ran in, so a shipped
+      build carries no local path (a user name in C:\Users\...). Release only: Debug keeps real paths
+      for the debugger.
+    -->
+    <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
+    <Authors>HintDot</Authors>
+    <Description>Engine-free core of the HintDot analytics SDKs for games and apps.</Description>
+    <Copyright>Copyright (c) 2026 HintDot</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/HintDot/hintdot-sdk-csharp</RepositoryUrl>
+    <PackageProjectUrl>https://hintdot.com</PackageProjectUrl>
+  </PropertyGroup>
+
+</Project>

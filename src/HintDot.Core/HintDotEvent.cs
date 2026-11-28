@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+
+namespace HintDotSdk.Core
+{
+    /// <summary>
+    /// One event as the SDK queues and sends it: an object of the server's
+    /// <c>POST /api/v1/events</c> <c>events</c> array.
+    /// </summary>
+    public sealed class HintDotEvent
+    {
+        /// <summary>A UUID v7 chosen here, so the server can drop a resent copy.</summary>
+        public string EventId;
+
+        /// <summary>The event name, already checked by <see cref="EventRules"/>.</summary>
+        public string Name;
+
+        /// <summary>The device time the event happened at, UTC.</summary>
+        public DateTime ClientTime;
+
+        /// <summary>The install id in full mode. <c>null</c> in anonymous mode.</summary>
+        public string InstallId;
+
+        /// <summary>
+        /// The device's random id for the week, sent instead of <see cref="InstallId"/> when there is none.
+        /// <c>null</c> otherwise, and then not sent.
+        /// </summary>
+        public string AnonId;
+
+        /// <summary>The SDK session the event belongs to.</summary>
+        public string SessionId;
+
+        /// <summary>The event's number within its session, from 0.</summary>
+        public long Seq;
+
+        /// <summary>The game's version. Empty when unknown.</summary>
+        public string AppVersion;
+
+        /// <summary>The platform tag (<c>windows</c>, <c>macos</c>, <c>linux</c>).</summary>
+        public string Platform;
+
+        /// <summary>The game engine's name (<c>unity</c>). Empty when unknown, and then not sent.</summary>
+        public string Engine;
+
+        /// <summary>The engine's version. Empty when unknown, and then not sent.</summary>
+        public string EngineVersion;
+
+        /// <summary>
+        /// The install's number of the session the event belongs to, from 1, in full mode. 0 in anonymous
+        /// mode, and then not sent.
+        /// </summary>
+        public long SessionNum;
+
+        /// <summary>Custom properties, already checked by <see cref="EventRules"/>. May be empty, never null.</summary>
+        public IDictionary<string, object> Props = new Dictionary<string, object>();
+
+        /// <summary>
+        /// The stack trace of an <c>error</c> or <c>crash</c> event, at most <see cref="EventRules.MaxStackLength"/>
+        /// characters. <c>null</c> or empty for every other event, and then not sent.
+        /// </summary>
+        public string Stack;
+
+        /// <summary>
+        /// The frames of an <c>error</c> event's stack (<see cref="StackParser"/>), which the server groups
+        /// it by. <c>null</c> or empty for every other event, and then not sent.
+        /// </summary>
+        public IList<StackFrame> Frames;
+
+        /// <summary>
+        /// The log lines a <c>crash</c> event's run wrote before it crashed, at most
+        /// <see cref="CrashLog.MaxLogLength"/> characters. <c>null</c> or empty otherwise, and then not sent.
+        /// </summary>
+        public string Log;
+
+        /// <summary>The event as one line of JSON, without a line break.</summary>
+        public string ToJson()
+        {
+            var text = new StringBuilder(256);
+            text.Append("{\"event_id\":");
+            JsonWriter.AppendString(text, EventId);
+            text.Append(",\"name\":");
+            JsonWriter.AppendString(text, Name);
+            text.Append(",\"client_timestamp\":");
+            JsonWriter.AppendString(text, Iso(ClientTime));
+            if (!string.IsNullOrEmpty(InstallId))
+            {
+                text.Append(",\"install_id\":");
+                JsonWriter.AppendString(text, InstallId);
+            }
+            else if (!string.IsNullOrEmpty(AnonId))
+            {
+                text.Append(",\"anon_id\":");
+                JsonWriter.AppendString(text, AnonId);
+            }
+
+            text.Append(",\"session_id\":");
+            JsonWriter.AppendString(text, SessionId);
+            text.Append(",\"seq\":").Append(Seq.ToString(CultureInfo.InvariantCulture));
+            text.Append(",\"app_version\":");
+            JsonWriter.AppendString(text, AppVersion ?? string.Empty);
+            text.Append(",\"platform\":");
+            JsonWriter.AppendString(text, Platform ?? string.Empty);
+            if (!string.IsNullOrEmpty(Engine))
+            {
+                text.Append(",\"engine\":");
+                JsonWriter.AppendString(text, Engine);
+            }
+
+            if (!string.IsNullOrEmpty(EngineVersion))
+            {
+                text.Append(",\"engine_version\":");
+                JsonWriter.AppendString(text, EngineVersion);
+            }
+
+            if (SessionNum > 0)
+            {
+                text.Append(",\"session_num\":").Append(SessionNum.ToString(CultureInfo.InvariantCulture));
+            }
+
+            text.Append(",\"props\":");
+            JsonWriter.Append(text, Props);
+            if (!string.IsNullOrEmpty(Stack))
+            {
+                text.Append(",\"stack\":");
+                JsonWriter.AppendString(text, Stack);
+            }
+
+            if (Frames != null && Frames.Count > 0)
+            {
+                text.Append(",\"frames\":[");
+                for (int i = 0; i < Frames.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        text.Append(',');
+                    }
+
+                    JsonWriter.Append(text, Frames[i].ToJson());
+                }
+
+                text.Append(']');
+            }
+
+            if (!string.IsNullOrEmpty(Log))
+            {
+                text.Append(",\"log\":");
+                JsonWriter.AppendString(text, Log);
+            }
+
+            text.Append('}');
+            return text.ToString();
+        }
+
+        /// <summary>A UTC time as the server reads it: ISO-8601 with milliseconds and <c>Z</c>.</summary>
+        public static string Iso(DateTime utc)
+        {
+            return DateTime.SpecifyKind(utc, DateTimeKind.Utc)
+                .ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+        }
+    }
+}

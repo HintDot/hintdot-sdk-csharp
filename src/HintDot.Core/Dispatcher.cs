@@ -1,0 +1,253 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace HintDotSdk.Core
+{
+    /// <summary>Where and how a <see cref="Dispatcher"/> sends.</summary>
+    public sealed class DispatcherSettings
+    {
+        /// <summary>The ingestion URL, <c>…/api/v1/events</c>.</summary>
+        public string Url;
+
+        /// <summary>The app's ingestion key.</summary>
+        public string ApiKey;
+
+        /// <summary>The SDK and its version, <c>unity/0.1.0</c>: marks the batch as an SDK's.</summary>
+        public string Sdk;
+
+        /// <summary>True for the Editor and development builds: the server hides them in reports.</summary>
+        public bool Debug;
+
+        /// <summary>How often to look for queued batches while nothing else asks for a send.</summary>
+        public TimeSpan Interval;
+    }
+
+    /// <summary>
+    /// Sends the queue's batches, oldest first and one request at a time, and applies
+    /// <see cref="SendPolicy"/> to each answer.
+    /// </summary>
+    /// <remarks>
+    /// Driven by <see cref="Tick"/>, which the Unity layer calls from the main thread, because
+    /// <c>UnityWebRequest</c> lives there. The batch envelope is built at each attempt, so
+    /// <c>sent_at</c> is always that attempt's device time: a time kept from an earlier attempt would
+    /// make the server shift every event forward by the gap between the two. Thread-safe.
+    /// </remarks>
+    public sealed class Dispatcher
+    {
+        private readonly EventQueue queue;
+        private readonly ITransport transport;
+        private readonly IClock clock;
+        private readonly Func<bool> isOnline;
+        private readonly ILog log;
+        private readonly Random random;
+        private readonly DispatcherSettings settings;
+        private readonly object gate = new object();
+
+        private bool inFlight;
+        private bool stopped;
+        private int failures;
+        private DateTime nextLook = DateTime.MinValue;
+        private DateTime backoffUntil = DateTime.MinValue;
+
+        /// <param name="queue">the batches to send</param>
+        /// <param name="transport">sends a request</param>
+        /// <param name="clock">the device time for <c>sent_at</c>, the interval and the backoff</param>
+        /// <param name="isOnline">false while the device has no network at all. Checked before each attempt</param>
+        /// <param name="log">told about dropped batches and a rejected key</param>
+        /// <param name="random">the backoff jitter</param>
+        /// <param name="settings">the endpoint and the batch envelope</param>
+        public Dispatcher(EventQueue queue, ITransport transport, IClock clock, Func<bool> isOnline, ILog log,
+            Random random, DispatcherSettings settings)
+        {
+            this.queue = queue;
+            this.transport = transport;
+            this.clock = clock;
+            this.isOnline = isOnline;
+            this.log = log;
+            this.random = random;
+            this.settings = settings;
+        }
+
+        /// <summary>
+        /// True once the server answered 401: the key is unknown or was replaced. Nothing is sent
+        /// until the next launch. The queue is kept for a corrected key.
+        /// </summary>
+        public bool Stopped
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return stopped;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Starts an attempt when one is due: the interval has passed or <see cref="Flush"/> was
+        /// called, no backoff is running, no request is in flight, and the device is online. Seals the
+        /// batch being filled first, so the newest events go too.
+        /// </summary>
+        public void Tick()
+        {
+            QueuedFile file;
+            string body;
+            lock (gate)
+            {
+                DateTime now = clock.UtcNow;
+                if (inFlight || stopped || now < backoffUntil || now < nextLook)
+                {
+                    return;
+                }
+
+                nextLook = now + settings.Interval;
+                if (!isOnline())
+                {
+                    return;
+                }
+
+                queue.Seal();
+                file = queue.Oldest();
+                if (file == null)
+                {
+                    return;
+                }
+
+                body = Body(file, now);
+                inFlight = true;
+            }
+
+            transport.Post(settings.Url, body, result => OnAnswer(file, result));
+        }
+
+        /// <summary>
+        /// Makes the next <see cref="Tick"/> send without waiting for the interval. A running backoff
+        /// is kept: the server asked for the pause.
+        /// </summary>
+        public void Flush()
+        {
+            lock (gate)
+            {
+                nextLook = DateTime.MinValue;
+            }
+        }
+
+        /// <summary>Forgets the backoff: the queue was cleared, there is nothing to back off for.</summary>
+        public void Reset()
+        {
+            lock (gate)
+            {
+                failures = 0;
+                backoffUntil = DateTime.MinValue;
+            }
+        }
+
+        private void OnAnswer(QueuedFile file, HttpResult result)
+        {
+            lock (gate)
+            {
+                inFlight = false;
+                SendDecision decision = SendPolicy.Decide(result, failures + 1, random);
+                DateTime now = clock.UtcNow;
+                switch (decision.Action)
+                {
+                    case SendAction.Delete:
+                        LogRefused(file, result.Body);
+                        queue.Delete(file);
+                        break;
+                    case SendAction.Drop:
+                        log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
+                                 + result.Status + "; it was dropped.");
+                        queue.Delete(file);
+                        break;
+                    case SendAction.Split:
+                        if (!queue.Split(file))
+                        {
+                            log.Warn("An event is larger than the server accepts (HTTP 413); it was dropped.");
+                            queue.Delete(file);
+                        }
+
+                        break;
+                    case SendAction.Stop:
+                        log.Warn("The server does not know this API key (HTTP 401). Sending stops until the next "
+                                 + "launch; queued events are kept.");
+                        stopped = true;
+                        return;
+                    case SendAction.Retry:
+                        failures++;
+                        backoffUntil = now + decision.Delay;
+                        return;
+                }
+
+                /* Answered: the rest of a backlog goes at the next tick, new events at the interval. */
+                failures = 0;
+                backoffUntil = DateTime.MinValue;
+                nextLook = queue.HasSealed() ? DateTime.MinValue : now + settings.Interval;
+            }
+        }
+
+        /*
+         * The events the server stored the batch without, named in its answer as
+         * refused: [{index, reason, field}], index into the batch's events. One warning each, so a
+         * rule the device does not check (or a newer one) still shows in the developer's console. A
+         * body that is not that shape is ignored: the batch was taken either way.
+         */
+        private void LogRefused(QueuedFile file, string body)
+        {
+            Dictionary<string, object> answer = body == null ? null : JsonReader.TryParseObject(body);
+            if (answer == null || !(answer.TryGetValue("data", out object data) && data is Dictionary<string, object> fields)
+                || !(fields.TryGetValue("refused", out object list) && list is List<object> refused))
+            {
+                return;
+            }
+
+            foreach (object item in refused)
+            {
+                if (!(item is Dictionary<string, object> entry))
+                {
+                    continue;
+                }
+
+                long index = entry.TryGetValue("index", out object at) && at is long n ? n : -1;
+                string name = index >= 0 && index < file.Lines.Count ? EventName(file.Lines[(int)index]) : null;
+                string reason = entry.TryGetValue("reason", out object why) ? why as string : null;
+                string field = entry.TryGetValue("field", out object what) ? what as string : null;
+                log.Warn("The server refused the event \"" + (name ?? "?") + "\": " + (reason ?? "unknown reason")
+                         + (string.IsNullOrEmpty(field) ? "" : " (" + field + ")")
+                         + ".");
+            }
+        }
+
+        private static string EventName(string line)
+        {
+            Dictionary<string, object> fields = JsonReader.TryParseObject(line);
+            return fields != null && fields.TryGetValue("name", out object name) ? name as string : null;
+        }
+
+        private string Body(QueuedFile file, DateTime now)
+        {
+            var text = new StringBuilder(256 * file.Lines.Count + 128);
+            text.Append("{\"api_key\":");
+            JsonWriter.AppendString(text, settings.ApiKey);
+            text.Append(",\"sent_at\":");
+            JsonWriter.AppendString(text, HintDotEvent.Iso(now));
+            text.Append(",\"sdk\":");
+            JsonWriter.AppendString(text, settings.Sdk);
+            text.Append(",\"debug\":").Append(settings.Debug ? "true" : "false");
+            text.Append(",\"events\":[");
+            for (int i = 0; i < file.Lines.Count; i++)
+            {
+                if (i > 0)
+                {
+                    text.Append(',');
+                }
+
+                text.Append(file.Lines[i]);
+            }
+
+            text.Append("]}");
+            return text.ToString();
+        }
+    }
+}

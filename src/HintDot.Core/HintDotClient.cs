@@ -1,0 +1,812 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace HintDotSdk.Core
+{
+    /// <summary>
+    /// The engine-free SDK: consent, sessions, automatic events, the disk queue and sending.
+    /// The Unity layer owns one instance and forwards the
+    /// application's lifecycle to it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
+    /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
+    /// <see cref="Track"/> and <see cref="ReportError"/> may be called from any thread. Calls before
+    /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
+    /// </para>
+    /// <para>
+    /// Both modes collect from <see cref="Start"/> without an identifier.
+    /// In full mode <see cref="SetConsent"/> with <c>true</c> adds an install id from then on, and
+    /// <c>false</c> drops it with every event queued under it. Collecting goes on anonymously.
+    /// <see cref="SetOptOut"/> with <c>true</c> stops all collection, the anonymous kind included.
+    /// </para>
+    /// <para>Never throws for bad input or I/O: problems go to <see cref="HintDotHost.Log"/>. Thread-safe.</para>
+    /// </remarks>
+    public sealed class HintDotClient : IDisposable
+    {
+        /// <summary>The ingestion path under <see cref="HintDotConfig.Endpoint"/>.</summary>
+        public const string IngestPath = "/api/v1/events";
+
+        /// <summary>How often the open session is saved for recovery after a crash.</summary>
+        public static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(10);
+
+        /// <summary>How often queued events are sent in a release build.</summary>
+        public static readonly TimeSpan SendInterval = TimeSpan.FromSeconds(30);
+
+        /// <summary>How often queued events are sent in the Editor and development builds.</summary>
+        public static readonly TimeSpan DebugSendInterval = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// The longest a focused session goes without an event: after this long with none, a
+        /// <c>heartbeat</c> tells the server the session is still played, so a
+        /// realtime view keeps counting it. It is sent with the next tick rather than at the next
+        /// <see cref="SendInterval"/>. The server counts a session silent after 90 seconds with no event,
+        /// which leaves room for one late send, not for three missed keep-alives.
+        /// </summary>
+        public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
+
+        /// <summary>The name of the SDK's keep-alive event.</summary>
+        public const string HeartbeatEvent = "heartbeat";
+
+        /// <summary>
+        /// The name of the event a native crash is reported with on the next launch: <c>code</c>,
+        /// <c>module</c>, <c>offset</c> and, for an access violation, <c>access</c> and <c>address</c>, with
+        /// the crashed run's stack and last log lines.
+        /// </summary>
+        public const string CrashEvent = "crash";
+
+        private readonly HintDotConfig config;
+        private readonly HintDotHost host;
+        private readonly ILog log;
+        private readonly StateStore store;
+        private readonly EventQueue queue;
+        private readonly Dispatcher dispatcher;
+        private readonly SessionTracker tracker = new SessionTracker();
+        private readonly ErrorFilter errors = new ErrorFilter();
+        private readonly object gate = new object();
+
+        private QueueWriter writer;
+        private HangWatch hangs;
+        private bool stallRecorded;
+        private SdkState state = new SdkState();
+        private bool started;
+        private bool closed;
+        private DateTime lastSave;
+        private DateTime lastEmit;
+
+        /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
+        public HintDotClient(HintDotConfig config, HintDotHost host)
+        {
+            if (config == null || string.IsNullOrEmpty(config.ApiKey) || string.IsNullOrEmpty(config.Endpoint))
+            {
+                throw new ArgumentException("An API key and an endpoint are required.");
+            }
+
+            if (host == null || host.Transport == null || string.IsNullOrEmpty(host.DataDirectory))
+            {
+                throw new ArgumentException("A transport and a data folder are required.");
+            }
+
+            this.config = config;
+            this.host = host;
+            log = host.Log ?? NullLog.Instance;
+            Directory = Path.Combine(host.DataDirectory, "hintdot", KeyHash(config.ApiKey));
+            store = new StateStore(Directory, log);
+            queue = new EventQueue(Path.Combine(Directory, "queue"), host.Clock, log);
+            dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
+                new DispatcherSettings
+                {
+                    Url = config.Endpoint.TrimEnd('/') + IngestPath,
+                    ApiKey = config.ApiKey,
+                    Sdk = config.Sdk,
+                    Debug = config.Debug,
+                    Interval = config.Debug ? DebugSendInterval : SendInterval,
+                });
+        }
+
+        /// <summary>
+        /// This app key's folder: <c>state.json</c> and <c>queue/</c>. One folder per key, so two
+        /// games on one PC never share a queue.
+        /// </summary>
+        public string Directory { get; }
+
+        /// <summary>The player's stored consent answer.</summary>
+        public HintDotConsent Consent
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return state.Consent;
+                }
+            }
+        }
+
+        /// <summary>True while the player has opted out of all collection (<see cref="SetOptOut"/>).</summary>
+        public bool OptedOut
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return state.OptedOut;
+                }
+            }
+        }
+
+        /// <summary>The queue, for the Unity layer's diagnostics and for tests.</summary>
+        public EventQueue Queue => queue;
+
+        /// <summary>
+        /// The freeze watch, for tests: <c>null</c> until collecting starts, and always when
+        /// <see cref="HintDotHost.WatchHangs"/> is off.
+        /// </summary>
+        public HangWatch Hangs => hangs;
+
+        /// <summary>
+        /// Loads the stored state and, unless the player opted out, ends a session the previous run left open
+        /// (<c>reason: recovered</c>, with its <c>cause</c>: <c>crash</c> when
+        /// <see cref="HintDotHost.CrashFolder"/> holds a crash report written since it started, <c>hang</c> when
+        /// the game was frozen at the end, else <c>unknown</c>) and starts a new one. Idempotent.
+        /// </summary>
+        public void Start()
+        {
+            lock (gate)
+            {
+                if (started)
+                {
+                    return;
+                }
+
+                started = true;
+                state = store.Load();
+                if (state.OptedOut)
+                {
+                    queue.Clear();
+                    return;
+                }
+
+                StartHelpers();
+                Begin(host.Clock.UtcNow);
+            }
+        }
+
+        /// <summary>
+        /// Queues a custom event. Dropped with a warning when it breaks the server's rules
+        /// (<see cref="EventRules"/>). Dropped silently while the player has opted out. An event the game sends
+        /// while the SDK holds it unfocused or paused marks it active again (a <c>heartbeat</c> with
+        /// <c>focused: true</c>): the game is being played, whatever focus the engine last reported.
+        /// </summary>
+        /// <param name="name">the event name</param>
+        /// <param name="props">custom properties, may be <c>null</c>. Copied, so the caller may reuse it</param>
+        public void Track(string name, IDictionary<string, object> props = null)
+        {
+            lock (gate)
+            {
+                if (!Open() || !Collecting)
+                {
+                    return;
+                }
+
+                if (!EventRules.TryPrepare(name, props, out Dictionary<string, object> clean, out string problem))
+                {
+                    log.Warn(problem);
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                Wake(now);
+                TrackLocked(name, clean, now);
+            }
+        }
+
+        /* A game event proves play: an engine that reported a focus loss may never report the return. */
+        private void Wake(DateTime now)
+        {
+            if (tracker.Active)
+            {
+                return;
+            }
+
+            DateTime? quietSince = tracker.Resume(now);
+            if (quietSince.HasValue)
+            {
+                EndSession("timeout", quietSince.Value);
+            }
+
+            if (tracker.Current != null)
+            {
+                Heartbeat(true, now);
+            }
+        }
+
+        /// <summary>
+        /// Queues an <c>error</c> event for an unhandled exception, with its stack parsed into
+        /// <c>frames</c> (<see cref="StackParser"/>): once per type and first in-app frame per session
+        /// (<see cref="ErrorFilter"/>), at most
+        /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones. The type and message
+        /// are cut to <see cref="EventRules.MaxValueLength"/> characters, the stack (sent in its own
+        /// field, not as a property) to <see cref="EventRules.MaxStackLength"/>. Ignored when
+        /// <see cref="HintDotConfig.ReportErrors"/> is off.
+        /// </summary>
+        public void ReportError(string type, string message, string stack)
+        {
+            lock (gate)
+            {
+                if (!config.ReportErrors || !Open() || !Collecting)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                EnsureSession(now);
+                /* The frames come from the stack as sent, so the reader sees the frames the group is keyed by. */
+                string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
+                List<StackFrame> frames = StackParser.Parse(sent);
+                string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
+                if (!errors.Admit(type, cutMessage, frames))
+                {
+                    return;
+                }
+
+                TrackLocked("error", new Dictionary<string, object>
+                {
+                    ["message"] = cutMessage,
+                    ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
+                }, now, sent, frames);
+            }
+        }
+
+        /// <summary>
+        /// Records the player's answer. It is stored, so later launches keep it. In full mode <c>true</c>
+        /// gives the install a new id and <c>first_launch</c>, and the open session goes on under it.
+        /// <c>false</c> after a <c>true</c> deletes the id, every queued event and the open session, and
+        /// starts a new anonymous one. In anonymous mode the answer changes nothing sent. Repeating the
+        /// current answer does nothing, and so does any answer while the player has opted out
+        /// (<see cref="SetOptOut"/>).
+        /// </summary>
+        public void SetConsent(bool granted)
+        {
+            lock (gate)
+            {
+                HintDotConsent answer = granted ? HintDotConsent.Granted : HintDotConsent.Denied;
+                if (!Open() || !Collecting || state.Consent == answer)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                bool identified = state.InstallId != null;
+                state.Consent = answer;
+                if (granted && config.Mode == HintDotMode.Full)
+                {
+                    /* The session goes on: ending it here would read as the player quitting at the dialog. */
+                    state.InstallId = Guid.NewGuid().ToString("D");
+                    state.AnonId = null;
+                    state.AnonWeek = null;
+                    state.SessionCount = tracker.Current != null ? 1 : 0;
+                    TrackLocked("first_launch", new Dictionary<string, object>(), now);
+                    state.FirstLaunchSent = true;
+                    store.Save(state);
+                    dispatcher.Flush();
+                    return;
+                }
+
+                if (!identified)
+                {
+                    store.Save(state);
+                    return;
+                }
+
+                /* Withdrawn: what was queued under the id goes with it. */
+                tracker.End();
+                queue.Clear();
+                dispatcher.Reset();
+                state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
+                StartSession(now);
+                dispatcher.Flush();
+            }
+        }
+
+        /// <summary>
+        /// The player's "do not count me", for a game's settings or privacy screen rather than the consent
+        /// dialog: the objection the consent-free anonymous collection must allow.
+        /// <c>true</c> deletes the queue, the install id, the consent answer and the open session without
+        /// sending a <c>session_end</c>, and stops all collection, on later launches too. <c>false</c>
+        /// starts again anonymously with a new session, as on a first launch with no answer. Repeating the
+        /// current choice does nothing.
+        /// </summary>
+        public void SetOptOut(bool optedOut)
+        {
+            lock (gate)
+            {
+                if (!Open() || state.OptedOut == optedOut)
+                {
+                    return;
+                }
+
+                if (optedOut)
+                {
+                    tracker.End();
+                    queue.Clear();
+                    dispatcher.Reset();
+                    state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
+                    store.Save(state);
+                    return;
+                }
+
+                state.OptedOut = false;
+                StartHelpers();
+                Begin(host.Clock.UtcNow);
+            }
+        }
+
+        /// <summary>
+        /// The main-thread tick: times the session out after 30 minutes of inactivity, saves it
+        /// every <see cref="SaveInterval"/>, sends a <c>heartbeat</c> at once when the focused session has
+        /// queued nothing for <see cref="HeartbeatInterval"/> and the device is online, and sends when a
+        /// send is due. Each call tells the freeze watch (<see cref="HintDotHost.WatchHangs"/>) the main thread
+        /// is alive, so call it from the main thread only.
+        /// </summary>
+        public void Tick()
+        {
+            lock (gate)
+            {
+                if (!Open() || !Collecting)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                hangs?.Beat(now, tracker.Active);
+                DateTime? quietSince = tracker.Advance(now);
+                if (quietSince.HasValue)
+                {
+                    EndSession("timeout", quietSince.Value);
+                }
+
+                /* Back from a freeze: the stored session must stop saying it is frozen. */
+                if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
+                {
+                    SaveSession(now);
+                }
+
+                stallRecorded = false;
+
+                /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
+                if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
+                    && host.IsOnline())
+                {
+                    Heartbeat(true, now);
+                }
+
+                if (writer == null)
+                {
+                    queue.Persist();
+                }
+            }
+
+            dispatcher.Tick();
+        }
+
+        /// <summary>
+        /// Unity's <c>OnApplicationFocus</c>. Losing focus queues a <c>heartbeat</c> with
+        /// <c>focused: false</c> (the player stepped away, the game did not stop), saves the session
+        /// and sends at once. Regaining it after 30 minutes ends the old session and starts a new one.
+        /// </summary>
+        public void OnFocus(bool hasFocus)
+        {
+            Activity(now => tracker.SetFocus(hasFocus, now));
+        }
+
+        /// <summary>Unity's <c>OnApplicationPause</c>: as <see cref="OnFocus"/>, with pausing as losing focus.</summary>
+        public void OnPause(bool paused)
+        {
+            Activity(now => tracker.SetPause(paused, now));
+        }
+
+        /// <summary>Makes the next <see cref="Tick"/> send without waiting for the interval.</summary>
+        public void Flush()
+        {
+            dispatcher.Flush();
+        }
+
+        /// <summary>
+        /// Unity's <c>Application.quitting</c>: queues <c>session_end</c> (<c>reason: quit</c>) and
+        /// writes the queue to disk. The next launch sends it. Nothing is sent now, so the player's
+        /// quit is never delayed. Later calls are ignored.
+        /// </summary>
+        public void Quit()
+        {
+            lock (gate)
+            {
+                if (!started || closed)
+                {
+                    return;
+                }
+
+                closed = true;
+                hangs?.Dispose();
+                if (tracker.Current != null)
+                {
+                    DateTime now = host.Clock.UtcNow;
+                    DateTime? quietSince = tracker.Advance(now);
+                    if (quietSince.HasValue)
+                    {
+                        EndSession("timeout", quietSince.Value);
+                    }
+                    else
+                    {
+                        EndSession("quit", now);
+                    }
+                }
+
+                writer?.Dispose();
+                queue.Persist();
+            }
+        }
+
+        /// <summary>Same as <see cref="Quit"/>.</summary>
+        public void Dispose()
+        {
+            Quit();
+        }
+
+        private bool Collecting => !state.OptedOut;
+
+        private bool Open()
+        {
+            return started && !closed;
+        }
+
+        private void Activity(Func<DateTime, DateTime?> change)
+        {
+            bool send;
+            lock (gate)
+            {
+                if (!Open() || !Collecting)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                bool wasActive = tracker.Active;
+                DateTime? quietSince = change(now);
+                hangs?.Beat(now, tracker.Active);
+                if (quietSince.HasValue)
+                {
+                    EndSession("timeout", quietSince.Value);
+                }
+
+                send = !tracker.Active;
+                if (tracker.Active && tracker.Current == null)
+                {
+                    StartSession(now);
+                }
+                else if (send && tracker.Current != null)
+                {
+                    /* Once per step away: losing focus and then pausing is one absence. */
+                    if (wasActive)
+                    {
+                        Heartbeat(false, now);
+                    }
+
+                    SaveSession(now);
+                }
+                else if (tracker.Active && !wasActive)
+                {
+                    /* Back: say so now rather than at the next interval. */
+                    Heartbeat(true, now);
+                }
+            }
+
+            if (send)
+            {
+                /* An unfocused game may stop ticking (runInBackground off): send now, not at the next tick. */
+                dispatcher.Flush();
+                dispatcher.Tick();
+            }
+        }
+
+        private void Begin(DateTime now)
+        {
+            SessionSnapshot left = state.Session;
+            if (left != null)
+            {
+                /* Killed, frozen or crashed: the session ends where it was last saved. */
+                Dictionary<string, object> props = SessionEndProps(left, left.LastActivity, "recovered");
+                CrashInfo crash = CrashReports.FindBetween(host.CrashFolder, left.StartedAt, now);
+                props["cause"] = crash != null ? "crash" : left.StalledSince.HasValue ? "hang" : "unknown";
+                if (crash == null && left.StalledSince.HasValue)
+                {
+                    props["stalled_at"] = HintDotEvent.Iso(left.StalledSince.Value);
+                }
+
+                Emit("session_end", props, left.LastActivity, left.Id, left.NextSeq, true);
+                if (crash != null)
+                {
+                    EmitCrash(crash, left);
+                }
+
+                state.Session = null;
+            }
+
+            StartSession(now);
+            if (state.InstallId != null && !state.FirstLaunchSent)
+            {
+                TrackLocked("first_launch", new Dictionary<string, object>(), now);
+                state.FirstLaunchSent = true;
+            }
+
+            if (state.Version != null && (state.Version != config.AppVersion || BuildChanged()))
+            {
+                TrackLocked("app_update", new Dictionary<string, object> { ["previous_version"] = state.Version }, now);
+            }
+
+            state.Version = config.AppVersion;
+            /* An unknown build (the Editor) keeps the last known one, so Editor runs between two runs of one build are no update. */
+            if (!string.IsNullOrEmpty(config.Build)) state.Build = config.Build;
+            store.Save(state);
+            dispatcher.Flush();
+        }
+
+        /*
+         * The crash as an event of the session it ended, after its session_end (which stands at the last
+         * save, before the crash): the dump's exception and the crashed run's stack and last log lines.
+         */
+        private void EmitCrash(CrashInfo crash, SessionSnapshot left)
+        {
+            var props = new Dictionary<string, object>
+            {
+                ["code"] = Hex(crash.Code, 8),
+                ["offset"] = Hex(crash.Offset, 1),
+            };
+            if (crash.Module != null)
+            {
+                props["module"] = EventRules.Cut(crash.Module, EventRules.MaxValueLength);
+            }
+
+            if (crash.Access != null && crash.Target.HasValue)
+            {
+                props["access"] = crash.Access;
+                props["address"] = Hex(crash.Target.Value, 1);
+            }
+
+            CrashLog.Read(crash.Folder == null ? null : Path.Combine(crash.Folder, "Player.log"), out string stack,
+                out string log);
+            DateTime at = crash.At > left.LastActivity ? crash.At : left.LastActivity;
+            Emit(CrashEvent, props, at, left.Id, left.NextSeq + 1, true, stack, log);
+        }
+
+        private static string Hex(ulong value, int digits)
+        {
+            return "0x" + value.ToString("X" + digits.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        }
+
+        /* The background helpers, started once at Start. */
+        private void StartHelpers()
+        {
+            if (writer == null && host.BackgroundWrites)
+            {
+                writer = new QueueWriter(queue);
+            }
+
+            if (hangs == null && host.WatchHangs)
+            {
+                hangs = new HangWatch(host.Clock, RecordStall);
+                hangs.Beat(host.Clock.UtcNow, tracker.Active);
+                if (host.BackgroundWrites)
+                {
+                    hangs.Run();
+                }
+            }
+        }
+
+        /*
+         * On the watch's thread. A main thread frozen inside the SDK holds the lock: then the stall is
+         * offered again at the next check rather than blocking the watch.
+         */
+        private bool RecordStall(DateTime since)
+        {
+            if (!Monitor.TryEnter(gate, TimeSpan.FromMilliseconds(200)))
+            {
+                return false;
+            }
+
+            try
+            {
+                SessionSnapshot open = tracker.Current;
+                if (!Open() || !Collecting || open == null)
+                {
+                    return true;
+                }
+
+                open.StalledSince = since;
+                state.Session = open;
+                store.Save(state);
+                stallRecorded = true;
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
+        /* Only two known builds can differ: the Editor has none, and it shares the data folder with a Windows build. */
+        private bool BuildChanged()
+        {
+            return !string.IsNullOrEmpty(state.Build) && !string.IsNullOrEmpty(config.Build) && state.Build != config.Build;
+        }
+
+        /*
+         * The open session's keep-alive. `focused` false marks the player stepping away. Sent with the next
+         * tick, not at the next interval: waiting for it would leave the server's newest event up to a
+         * minute old, and one failed send would make a played session look silent.
+         */
+        private void Heartbeat(bool focused, DateTime now)
+        {
+            Emit(HeartbeatEvent, new Dictionary<string, object> { ["focused"] = focused }, now, tracker.Current.Id,
+                tracker.NextSeq(), false);
+            dispatcher.Flush();
+        }
+
+        private void TrackLocked(string name, Dictionary<string, object> props, DateTime now, string stack = null,
+            IList<StackFrame> frames = null)
+        {
+            EnsureSession(now);
+            SessionSnapshot session = tracker.Current;
+            Emit(name, props, now, session.Id, tracker.NextSeq(), false, stack, null, frames);
+        }
+
+        private void EnsureSession(DateTime now)
+        {
+            DateTime? quietSince = tracker.Advance(now);
+            if (quietSince.HasValue)
+            {
+                EndSession("timeout", quietSince.Value);
+            }
+
+            if (tracker.Current == null)
+            {
+                StartSession(now);
+            }
+        }
+
+        private void StartSession(DateTime now)
+        {
+            tracker.Begin(UuidV7.New(now), now);
+            errors.Reset();
+            var device = new Dictionary<string, object>();
+            try
+            {
+                IDictionary<string, object> provided = host.DeviceProps();
+                if (provided != null)
+                {
+                    foreach (KeyValuePair<string, object> entry in provided)
+                    {
+                        device[entry.Key] = entry.Value;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                log.Warn("Could not read the device properties: " + e.Message);
+            }
+
+            if (state.InstallId != null)
+            {
+                state.SessionCount++;
+            }
+
+            if (!EventRules.TryPrepare("session_start", device, out Dictionary<string, object> props, out string problem))
+            {
+                log.Warn(problem);
+                props = new Dictionary<string, object>();
+            }
+
+            Emit("session_start", props, now, tracker.Current.Id, tracker.NextSeq(), true);
+            SaveSession(now);
+        }
+
+        private void EndSession(string reason, DateTime at)
+        {
+            SessionSnapshot ended = tracker.End();
+            if (ended == null)
+            {
+                return;
+            }
+
+            Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq, true);
+            state.Session = null;
+            store.Save(state);
+        }
+
+        private void SaveSession(DateTime now)
+        {
+            state.Session = tracker.Current;
+            store.Save(state);
+            lastSave = now;
+        }
+
+        private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
+            bool essential, string stack = null, string log = null, IList<StackFrame> frames = null)
+        {
+            var e = new HintDotEvent
+            {
+                Stack = stack,
+                Frames = frames,
+                Log = log,
+                EventId = UuidV7.New(host.Clock.UtcNow),
+                Name = name,
+                ClientTime = at,
+                InstallId = state.InstallId,
+                AnonId = AnonIdFor(at),
+                SessionId = sessionId,
+                Seq = seq,
+                AppVersion = config.AppVersion,
+                Platform = config.Platform,
+                Engine = config.Engine,
+                EngineVersion = config.EngineVersion,
+                SessionNum = state.InstallId != null ? state.SessionCount : 0,
+                Props = props,
+            };
+            queue.Append(e.ToJson(), essential);
+            writer?.Signal();
+            lastEmit = host.Clock.UtcNow;
+        }
+
+        /*
+         * The anonymous id for an event at `at`. Null with an install id. A new id at the start of each UTC
+         * week (the period of the server's anonymisation salt), never for an older week: a session
+         * recovered from last week or a clock set back keeps the current id rather than making another.
+         */
+        private string AnonIdFor(DateTime at)
+        {
+            if (state.InstallId != null)
+            {
+                return null;
+            }
+
+            string week = AnonymousId.WeekOf(at);
+            if (state.AnonId == null || string.CompareOrdinal(week, state.AnonWeek ?? string.Empty) > 0)
+            {
+                state.AnonId = Guid.NewGuid().ToString("D");
+                state.AnonWeek = week;
+                store.Save(state);
+            }
+
+            return state.AnonId;
+        }
+
+        /*
+         * duration_ms is the span from session_start to session_end, the number a reader checks against the
+         * two timestamps. engaged_ms is the part of it the game was focused and not paused.
+         */
+        private static Dictionary<string, object> SessionEndProps(SessionSnapshot ended, DateTime at, string reason)
+        {
+            long duration = Math.Max(0L, (long)(at - ended.StartedAt).TotalMilliseconds);
+            return new Dictionary<string, object>
+            {
+                ["duration_ms"] = duration,
+                ["engaged_ms"] = Math.Min(ended.EngagedMs, duration),
+                ["reason"] = reason,
+            };
+        }
+
+        private static string KeyHash(string apiKey)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(apiKey));
+                return BitConverter.ToString(hash, 0, 8).Replace("-", string.Empty).ToLowerInvariant();
+            }
+        }
+    }
+}

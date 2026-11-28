@@ -1,0 +1,259 @@
+using System;
+using System.IO;
+using System.Linq;
+using HintDotSdk.Core;
+using NUnit.Framework;
+
+namespace HintDotSdk.Core.Tests
+{
+    public class SendingTests
+    {
+        private TempDir temp;
+        private FakeClock clock;
+        private ListLog log;
+        private FakeTransport transport;
+        private EventQueue queue;
+        private bool online;
+        private Dispatcher dispatcher;
+
+        [SetUp]
+        public void SetUp()
+        {
+            temp = new TempDir();
+            clock = new FakeClock();
+            log = new ListLog();
+            transport = new FakeTransport();
+            online = true;
+            queue = new EventQueue(Path.Combine(temp.Path, "queue"), clock, log);
+            dispatcher = new Dispatcher(queue, transport, clock, () => online, log, new Random(1), new DispatcherSettings
+            {
+                Url = "http://localhost:8080/api/v1/events",
+                ApiKey = "key",
+                Sdk = "unity/0.1.0",
+                Debug = false,
+                Interval = TimeSpan.FromSeconds(30),
+            });
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            temp.Dispose();
+        }
+
+        private void Queue(int n)
+        {
+            queue.Append("{\"event_id\":\"id-" + n + "\",\"name\":\"e\"}", false);
+        }
+
+        [TestCase(200, SendAction.Delete)]
+        [TestCase(202, SendAction.Delete)]
+        [TestCase(401, SendAction.Stop)]
+        [TestCase(413, SendAction.Split)]
+        [TestCase(0, SendAction.Retry)]
+        [TestCase(408, SendAction.Retry)]
+        [TestCase(429, SendAction.Retry)]
+        [TestCase(500, SendAction.Retry)]
+        [TestCase(503, SendAction.Retry)]
+        [TestCase(400, SendAction.Drop)]
+        [TestCase(403, SendAction.Drop)]
+        [TestCase(404, SendAction.Drop)]
+        public void EachStatusHasOneAnswer(int status, SendAction expected)
+        {
+            Assert.That(SendPolicy.Decide(new HttpResult(status), 1, new Random(1)).Action, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void BackoffDoublesFromThirtySecondsToFifteenMinutesWithJitter()
+        {
+            var random = new Random(7);
+            double[] expected = { 30, 60, 120, 240, 480, 900, 900, 900 };
+            for (int failures = 1; failures <= expected.Length; failures++)
+            {
+                double seconds = SendPolicy.Backoff(failures, random).TotalSeconds;
+                Assert.That(seconds, Is.InRange(expected[failures - 1] * 0.8, Math.Min(expected[failures - 1] * 1.2, 900)),
+                    "after " + failures + " failure(s)");
+            }
+
+            Assert.That(SendPolicy.Backoff(1000, random), Is.LessThanOrEqualTo(SendPolicy.MaxBackoff));
+        }
+
+        [Test]
+        public void ALongerRetryAfterWins()
+        {
+            SendDecision decision = SendPolicy.Decide(new HttpResult(429, TimeSpan.FromMinutes(5)), 1, new Random(1));
+
+            Assert.That(decision.Delay, Is.EqualTo(TimeSpan.FromMinutes(5)));
+        }
+
+        [Test]
+        public void AStoredBatchIsDeletedAndTheBacklogDrainsOneRequestAtATime()
+        {
+            Queue(1);
+            queue.Seal();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Queue(2);
+            transport.Deferred = true;
+
+            dispatcher.Tick();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "one request in flight at a time");
+            Assert.That(transport.Events(0).Single()["event_id"], Is.EqualTo("id-1"), "oldest first");
+
+            transport.Answer(new HttpResult(202));
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(2), "the next batch goes without waiting the interval");
+            Assert.That(transport.Events(1).Single()["event_id"], Is.EqualTo("id-2"));
+            transport.Answer(new HttpResult(202));
+
+            Assert.That(queue.Oldest(), Is.Null);
+        }
+
+        [Test]
+        public void TheEnvelopeIsBuiltAtEachAttemptWithThatAttemptsDeviceTime()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(503));
+            DateTime firstAttempt = clock.UtcNow;
+            dispatcher.Tick();
+
+            clock.Advance(TimeSpan.FromMinutes(1));
+            DateTime secondAttempt = clock.UtcNow;
+            dispatcher.Tick();
+
+            Assert.That(transport.Requests, Has.Count.EqualTo(2));
+            Assert.That(transport.Body(0)["sent_at"], Is.EqualTo(HintDotEvent.Iso(firstAttempt)));
+            Assert.That(transport.Body(1)["sent_at"], Is.EqualTo(HintDotEvent.Iso(secondAttempt)));
+            Assert.That(transport.Events(1).Single()["event_id"], Is.EqualTo("id-1"), "the same event, so the server drops a repeat");
+            Assert.That(transport.Body(1)["api_key"], Is.EqualTo("key"));
+            Assert.That(transport.Body(1)["sdk"], Is.EqualTo("unity/0.1.0"));
+            Assert.That(transport.Body(1)["debug"], Is.EqualTo(false));
+            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
+        }
+
+        [Test]
+        public void AFailureBacksOffAndFlushDoesNotCutTheBackoffShort()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(0));
+            dispatcher.Tick();
+
+            clock.Advance(TimeSpan.FromSeconds(20));
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "inside the first backoff (at least 24 s)");
+
+            clock.Advance(TimeSpan.FromSeconds(20));
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(2));
+            Assert.That(queue.Oldest(), Is.Null, "the second attempt was answered 202");
+        }
+
+        [Test]
+        public void NothingIsTriedWhileOffline()
+        {
+            Queue(1);
+            online = false;
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Is.Empty);
+
+            online = true;
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Is.Empty, "the next look is after the interval");
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public void ARejectedBatchIsDroppedWithAWarning()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(400));
+
+            dispatcher.Tick();
+
+            Assert.That(queue.Oldest(), Is.Null);
+            Assert.That(log.Warnings, Has.Some.Contains("HTTP 400"));
+        }
+
+        /* Scenario N11. */
+        [Test]
+        public void RefusedEventsInTheAnswerAreLoggedAndTheBatchIsDeleted()
+        {
+            queue.Append("{\"event_id\":\"a\",\"name\":\"level_start\"}", false);
+            queue.Append("{\"event_id\":\"b\",\"name\":\"bad name\"}", false);
+            transport.Results.Enqueue(new HttpResult(202, null,
+                "{\"success\":true,\"data\":{\"accepted\":1,\"rejected\":1,"
+                + "\"refused\":[{\"index\":1,\"reason\":\"bad_name\",\"field\":\"\"}]}}"));
+
+            dispatcher.Tick();
+
+            Assert.That(queue.Oldest(), Is.Null);
+            Assert.That(log.Warnings, Has.Count.EqualTo(1));
+            Assert.That(log.Warnings[0], Does.Contain("\"bad name\"").And.Contain("bad_name"));
+        }
+
+        /* Scenario N11. */
+        [TestCase(null)]
+        [TestCase("not json")]
+        [TestCase("{\"success\":true,\"data\":{\"accepted\":1,\"rejected\":0}}")]
+        public void AnAnswerWithoutRefusedEventsLogsNothing(string body)
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(202, null, body));
+
+            dispatcher.Tick();
+
+            Assert.That(queue.Oldest(), Is.Null);
+            Assert.That(log.Warnings, Is.Empty);
+        }
+
+        [Test]
+        public void AnUnknownKeyStopsSendingButKeepsTheQueue()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(401));
+            dispatcher.Tick();
+
+            clock.Advance(TimeSpan.FromHours(1));
+            dispatcher.Flush();
+            dispatcher.Tick();
+
+            Assert.That(dispatcher.Stopped, Is.True);
+            Assert.That(transport.Requests, Has.Count.EqualTo(1));
+            Assert.That(queue.Oldest(), Is.Not.Null);
+        }
+
+        [Test]
+        public void ATooLargeBatchIsSentInHalves()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                Queue(i);
+            }
+
+            transport.Results.Enqueue(new HttpResult(413));
+            dispatcher.Tick();
+            dispatcher.Tick();
+            dispatcher.Tick();
+
+            Assert.That(transport.Requests, Has.Count.EqualTo(3));
+            Assert.That(transport.Events(1).Select(e => e["event_id"]), Is.EqualTo(new[] { "id-0", "id-1" }));
+            Assert.That(transport.Events(2).Select(e => e["event_id"]), Is.EqualTo(new[] { "id-2", "id-3" }));
+            Assert.That(queue.Oldest(), Is.Null);
+        }
+
+        [Test]
+        public void ATooLargeSingleEventIsDropped()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(413));
+
+            dispatcher.Tick();
+
+            Assert.That(queue.Oldest(), Is.Null);
+            Assert.That(log.Warnings, Has.Some.Contains("413"));
+        }
+    }
+}

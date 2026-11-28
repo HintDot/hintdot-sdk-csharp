@@ -1,0 +1,1012 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using HintDotSdk.Core;
+using NUnit.Framework;
+
+namespace HintDotSdk.Core.Tests
+{
+    public class HintDotClientTests
+    {
+        private TempDir temp;
+        private FakeClock clock;
+        private ListLog log;
+        private FakeTransport transport;
+
+        [SetUp]
+        public void SetUp()
+        {
+            temp = new TempDir();
+            clock = new FakeClock();
+            log = new ListLog();
+            transport = new FakeTransport { Deferred = true };
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            temp.Dispose();
+        }
+
+        private HintDotClient Client(HintDotMode mode, string version = "1.0.0", bool errors = true, Func<bool> isOnline = null,
+            string build = null, string crashFolder = null, bool watchHangs = false)
+        {
+            return new HintDotClient(
+                new HintDotConfig
+                {
+                    ApiKey = "key",
+                    Endpoint = "http://localhost:8080/",
+                    Mode = mode,
+                    AppVersion = version,
+                    Build = build ?? "build-" + version,
+                    Platform = "windows",
+                    Sdk = "unity/0.1.0",
+                    Engine = "unity",
+                    EngineVersion = "6000.6.8f1",
+                    ReportErrors = errors,
+                },
+                new HintDotHost
+                {
+                    Clock = clock,
+                    Transport = transport,
+                    DataDirectory = temp.Path,
+                    Log = log,
+                    DeviceProps = () => new Dictionary<string, object> { ["cpu"] = "Ryzen", ["ram_mb"] = 32768 },
+                    Random = new Random(1),
+                    BackgroundWrites = false,
+                    IsOnline = isOnline ?? (() => true),
+                    CrashFolder = crashFolder,
+                    WatchHangs = watchHangs,
+                });
+        }
+
+        private List<Dictionary<string, object>> Queued(HintDotClient client)
+        {
+            client.Queue.Persist();
+            return QueueFiles.Read(Path.Combine(client.Directory, "queue"));
+        }
+
+        private static List<string> Names(IEnumerable<Dictionary<string, object>> events)
+        {
+            return events.Select(e => (string)e["name"]).ToList();
+        }
+
+        private static Dictionary<string, object> Props(Dictionary<string, object> e)
+        {
+            return (Dictionary<string, object>)e["props"];
+        }
+
+        /* Scenario C1. */
+        [Test]
+        public void FullModeIsAnonymousUntilTheYesAndTheSessionGoesOn()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.Track("level_start");
+
+            Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Unknown));
+            List<Dictionary<string, object>> before = Queued(client);
+            Assert.That(Names(before), Is.EqualTo(new[] { "session_start", "level_start" }), "no first_launch yet");
+            Assert.That(before.Any(e => e.ContainsKey("install_id") || e.ContainsKey("session_num")), Is.False);
+
+            client.SetConsent(true);
+            client.Track("level_complete");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events),
+                Is.EqualTo(new[] { "session_start", "level_start", "first_launch", "level_complete" }));
+            string installId = (string)events[2]["install_id"];
+            Assert.That(Guid.TryParse(installId, out _), Is.True);
+            Assert.That(events.Skip(2).Select(e => e["install_id"]), Is.All.EqualTo(installId));
+            Assert.That(events.Take(2).Any(e => e.ContainsKey("install_id")), Is.False, "nothing sent is relabelled");
+            Assert.That(events.Select(e => e["seq"]), Is.EqualTo(new object[] { 0L, 1L, 2L, 3L }));
+            Assert.That(events.Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1), "one session");
+            Assert.That(events.Skip(2).Select(e => e["session_num"]), Is.All.EqualTo(1L), "on every event, not a property");
+            Assert.That(events.Select(e => e["engine"]), Is.All.EqualTo("unity"));
+            Assert.That(events.Select(e => e["engine_version"]), Is.All.EqualTo("6000.6.8f1"));
+            Assert.That(Props(events[0]).ContainsKey("session_num"), Is.False);
+            Assert.That(Props(events[0])["cpu"], Is.EqualTo("Ryzen"));
+            Assert.That(events[0]["app_version"], Is.EqualTo("1.0.0"));
+            Assert.That(events[0]["platform"], Is.EqualTo("windows"));
+        }
+
+        /* Scenario C1: the next launch keeps the id and counts its sessions. */
+        [Test]
+        public void AYesIsKeptByTheNextLaunch()
+        {
+            HintDotClient first = Client(HintDotMode.Full);
+            first.Start();
+            first.SetConsent(true);
+            string installId = (string)Queued(first).Last()["install_id"];
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            Dictionary<string, object> start = Queued(next).Last();
+            Assert.That(start["name"], Is.EqualTo("session_start"));
+            Assert.That(start["install_id"], Is.EqualTo(installId));
+            Assert.That(start["session_num"], Is.EqualTo(2L));
+            Assert.That(Names(Queued(next)).Count(n => n == "first_launch"), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void AnonymousModeCollectsAtOnceWithoutAnIdentifier()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Track("level_start", new Dictionary<string, object> { ["level"] = "1" });
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "level_start" }), "no first_launch");
+            Assert.That(events.Any(e => e.ContainsKey("install_id")), Is.False);
+            Assert.That(events.Any(e => e.ContainsKey("session_num")), Is.False, "no count of an anonymous player's sessions");
+            Assert.That(events.Select(e => e["engine"]), Is.All.EqualTo("unity"));
+        }
+
+        /* Scenario C7. */
+        [Test]
+        public void AnAnonymousIdLastsTheUtcWeekAndTheNextLaunchKeepsIt()
+        {
+            clock.UtcNow = new DateTime(2026, 11, 29, 23, 0, 0, DateTimeKind.Utc); /* a Sunday */
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            first.Track("level_start");
+            string sunday = (string)Queued(first).Last()["anon_id"];
+            Assert.That(Guid.TryParse(sunday, out _), Is.True);
+            Assert.That(Queued(first).Select(e => e["anon_id"]), Is.All.EqualTo(sunday));
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Assert.That(Queued(next).Last()["anon_id"], Is.EqualTo(sunday), "kept by the next launch");
+
+            clock.Advance(TimeSpan.FromHours(1)); /* Monday 00:00 UTC */
+            next.Track("level_complete");
+            string monday = (string)Queued(next).Last()["anon_id"];
+            Assert.That(monday, Is.Not.EqualTo(sunday), "a new week, a new id");
+
+            clock.UtcNow = new DateTime(2026, 11, 29, 12, 0, 0, DateTimeKind.Utc);
+            next.Track("level_fail");
+            Assert.That(Queued(next).Last()["anon_id"], Is.EqualTo(monday), "a clock set back keeps the current id");
+        }
+
+        /* Scenario C8. */
+        [Test]
+        public void AYesAWithdrawalAndAnOptOutDeleteTheAnonymousId()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            string before = (string)Queued(client).Last()["anon_id"];
+            Assert.That(before, Is.Not.Null.And.Not.Empty, "full mode before the answer is anonymous");
+
+            client.SetConsent(true);
+            client.Track("level_start");
+            Dictionary<string, object> identified = Queued(client).Last();
+            Assert.That(identified.ContainsKey("anon_id"), Is.False, "the install id replaces it");
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain(before));
+
+            client.SetConsent(false);
+            client.Track("level_complete");
+            string withdrawn = (string)Queued(client).Last()["anon_id"];
+            Assert.That(withdrawn, Is.Not.Null.And.Not.EqualTo(before), "a new one, never the old one back");
+
+            client.SetOptOut(true);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain(withdrawn));
+            client.SetOptOut(false);
+            client.Track("a");
+            Assert.That(Queued(client).Last()["anon_id"], Is.Not.EqualTo(withdrawn));
+        }
+
+        /* Scenario C3. */
+        [Test]
+        public void AWithdrawalDeletesTheIdAndItsEventsAndCollectingGoesOnAnonymously()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            client.Track("level_start");
+            string identified = (string)Queued(client)[0]["session_id"];
+            client.Queue.Seal();
+
+            client.SetConsent(false);
+            client.Track("level_complete");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "level_complete" }),
+                "the queue went with the id, a new session began");
+            Assert.That(events[0]["session_id"], Is.Not.EqualTo(identified));
+            Assert.That(events.Any(e => e.ContainsKey("install_id") || e.ContainsKey("session_num")), Is.False);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Contain("\"denied\"")
+                .And.Not.Contain("install_id\":\""));
+            client.Quit();
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            next.Track("level_start");
+            Assert.That(next.Consent, Is.EqualTo(HintDotConsent.Denied));
+            Assert.That(Queued(next).Any(e => e.ContainsKey("install_id")), Is.False, "the next launch stays anonymous");
+            Assert.That(Names(Queued(next)), Does.Contain("level_start"));
+        }
+
+        /* Scenario C6. */
+        [Test]
+        public void AnOptOutDeletesEverythingAndLaterLaunchesStaySilent()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            client.Track("level_start");
+            client.Queue.Seal();
+
+            client.SetOptOut(true);
+            client.Track("level_complete");
+            client.ReportError("Exception", "boom", "");
+            client.SetConsent(true);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Tick();
+
+            Assert.That(client.OptedOut, Is.True);
+            Assert.That(client.Queue.Count(), Is.Zero, "no session_end either");
+            Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Unknown), "the answer went, and a yes was ignored");
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Contain("\"opted_out\":true")
+                .And.Not.Contain("install_id\":\""));
+            client.Quit();
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            next.Track("level_start");
+            next.Tick();
+            Assert.That(next.OptedOut, Is.True);
+            Assert.That(next.Queue.Count(), Is.Zero);
+            Assert.That(transport.Requests, Is.Empty);
+        }
+
+        /* Scenario C6: opting back in. */
+        [Test]
+        public void OptingBackInStartsAnonymouslyWithANewSession()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            client.SetOptOut(true);
+            client.SetOptOut(false);
+            client.Track("a");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "a" }));
+            Assert.That(events.Any(e => e.ContainsKey("install_id")), Is.False);
+            Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Unknown), "the dialog may be shown again");
+            Assert.That(client.OptedOut, Is.False);
+        }
+
+        /* Scenario C3: a "no" before any "yes" has nothing to delete. */
+        [Test]
+        public void ANoBeforeAnyYesKeepsTheSession()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.Track("a");
+            client.SetConsent(false);
+            client.Track("b");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "a", "b" }));
+            Assert.That(events.Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void ConsentChangedBackGivesANewInstall()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            string first = (string)Queued(client)[1]["install_id"];
+            client.SetConsent(false);
+            client.SetConsent(true);
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }));
+            Assert.That(events[1]["install_id"], Is.Not.EqualTo(first));
+            Assert.That(events[1]["install_id"], Is.Not.Null);
+        }
+
+        [Test]
+        public void DurationIsTheWholeSpanAndEngagedTimeOnlyFocusedAndNotPaused()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            clock.Advance(TimeSpan.FromMinutes(10));
+            client.Tick();
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(5));
+            client.OnFocus(true);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.OnPause(true);
+            clock.Advance(TimeSpan.FromMinutes(4));
+            client.OnPause(false);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            client.Quit();
+
+            Dictionary<string, object> end = Queued(client).Last();
+            Assert.That(end["name"], Is.EqualTo("session_end"));
+            Assert.That(Props(end)["reason"], Is.EqualTo("quit"));
+            Assert.That(Props(end)["duration_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(22).TotalMilliseconds));
+            Assert.That(Props(end)["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(13).TotalMilliseconds));
+        }
+
+        [Test]
+        public void AGameEventWhileUnfocusedMarksTheGameActiveAgain()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Track("level_start");
+            clock.Advance(TimeSpan.FromMinutes(3));
+            client.Quit();
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events),
+                Is.EqualTo(new[] { "session_start", "heartbeat", "heartbeat", "level_start", "session_end" }));
+            Assert.That(Props(events[2])["focused"], Is.EqualTo(true), "the engine never reported the return");
+            Dictionary<string, object> end = events.Last();
+            Assert.That(Props(end)["duration_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(5).TotalMilliseconds));
+            Assert.That(Props(end)["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(3).TotalMilliseconds));
+        }
+
+        [Test]
+        public void ThirtyMinutesUnfocusedEndsTheSessionAndComingBackStartsANewOne()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            clock.Advance(TimeSpan.FromMinutes(3));
+            client.OnFocus(false);
+            DateTime leftAt = clock.UtcNow;
+
+            clock.Advance(TimeSpan.FromMinutes(29));
+            client.Tick();
+            Assert.That(Names(Queued(client)), Does.Not.Contain("session_end"), "29 minutes is still the session");
+
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Tick();
+            clock.Advance(TimeSpan.FromMinutes(10));
+            client.OnFocus(true);
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "heartbeat", "session_end", "session_start" }));
+            Assert.That(Props(events[1])["focused"], Is.EqualTo(false), "the player stepped away");
+            Assert.That(Props(events[2])["reason"], Is.EqualTo("timeout"));
+            Assert.That(events[2]["client_timestamp"], Is.EqualTo(HintDotEvent.Iso(leftAt)), "ended when the player left");
+            Assert.That(Props(events[2])["duration_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(3).TotalMilliseconds));
+            Assert.That(Props(events[2])["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(3).TotalMilliseconds));
+            Assert.That(events[2]["session_id"], Is.EqualTo(events[0]["session_id"]));
+            Assert.That(events[3]["session_id"], Is.Not.EqualTo(events[0]["session_id"]));
+            Assert.That(events[3]["seq"], Is.EqualTo(0L));
+        }
+
+        [Test]
+        public void AnUnfocusedGameThatStoppedTickingTimesOutWhenItComesBack()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromHours(2));
+            client.OnFocus(true);
+
+            Assert.That(Names(Queued(client)),
+                Is.EqualTo(new[] { "session_start", "heartbeat", "session_end", "session_start" }));
+        }
+
+        [Test]
+        public void ALaptopAsleepForAnHourIsNotPlayTime()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            clock.Advance(TimeSpan.FromMinutes(5));
+            client.Tick();
+            DateTime lastTick = clock.UtcNow;
+
+            clock.Advance(TimeSpan.FromHours(1));
+            client.Tick();
+            client.Track("level_start");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events),
+                Is.EqualTo(new[] { "session_start", "heartbeat", "session_end", "session_start", "level_start" }));
+            Assert.That(events[2]["client_timestamp"], Is.EqualTo(HintDotEvent.Iso(lastTick)));
+            Assert.That(Props(events[2])["duration_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(5).TotalMilliseconds));
+            Assert.That(Props(events[2])["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(5).TotalMilliseconds));
+        }
+
+        [Test]
+        public void AKilledGamesSessionIsEndedOnTheNextLaunchAsLastSaved()
+        {
+            HintDotClient killed = Client(HintDotMode.Full);
+            killed.Start();
+            killed.SetConsent(true);
+            for (int i = 0; i < 25; i++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                killed.Tick();
+            }
+
+            /* Saved at 10 s and 20 s. The last 5 seconds are lost with the process. No Quit. */
+            string killedSession = (string)Queued(killed)[0]["session_id"];
+            clock.Advance(TimeSpan.FromMinutes(3));
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+
+            List<Dictionary<string, object>> events = Queued(next);
+            Dictionary<string, object> recovered = events.Single(e => (string)e["name"] == "session_end");
+            Assert.That(recovered["session_id"], Is.EqualTo(killedSession));
+            Assert.That(Props(recovered)["reason"], Is.EqualTo("recovered"));
+            Assert.That(Props(recovered)["duration_ms"], Is.EqualTo(20_000L));
+            Assert.That(Props(recovered)["engaged_ms"], Is.EqualTo(20_000L));
+            Assert.That(recovered["client_timestamp"], Is.EqualTo(HintDotEvent.Iso(clock.UtcNow - TimeSpan.FromMinutes(3)
+                                                                               - TimeSpan.FromSeconds(5))));
+            Assert.That(recovered["seq"], Is.EqualTo(2L), "after session_start and first_launch");
+            Dictionary<string, object> newStart = events.Last();
+            Assert.That(newStart["name"], Is.EqualTo("session_start"));
+            Assert.That(newStart["session_id"], Is.Not.EqualTo(killedSession));
+            Assert.That(recovered["session_num"], Is.EqualTo(1L), "the killed session's own number");
+            Assert.That(newStart["session_num"], Is.EqualTo(2L));
+            Assert.That(newStart["install_id"], Is.EqualTo(recovered["install_id"]), "the same install");
+        }
+
+        private Dictionary<string, object> RecoveredEnd(HintDotClient next)
+        {
+            next.Start();
+            return Queued(next).Single(e => (string)e["name"] == "session_end");
+        }
+
+        [Test]
+        public void AKilledSessionWithNoCrashReportOrFreezeHasAnUnknownCause()
+        {
+            HintDotClient killed = Client(HintDotMode.Anonymous, crashFolder: Path.Combine(temp.Path, "Crashes", "Crash_now"));
+            killed.Start();
+            clock.Advance(TimeSpan.FromMinutes(1));
+
+            Dictionary<string, object> end = RecoveredEnd(Client(HintDotMode.Anonymous));
+
+            Assert.That(Props(end)["reason"], Is.EqualTo("recovered"));
+            Assert.That(Props(end)["cause"], Is.EqualTo("unknown"));
+            Assert.That(Props(end).Keys.Where(k => k.StartsWith("crash_")), Is.Empty);
+        }
+
+        [Test]
+        public void ACrashReportWrittenDuringTheSessionDescribesTheCrash()
+        {
+            string crashes = Path.Combine(temp.Path, "Crashes");
+            HintDotClient crashed = Client(HintDotMode.Anonymous);
+            crashed.Start();
+            DateTime crashAt = clock.UtcNow.AddSeconds(37);
+            DumpFile.Write(Path.Combine(crashes, "Crash_1", "crash.dmp"), crashAt, Minidump.AccessViolation,
+                DumpFile.D3dBase + 0x2F41A, new[] { 1UL, 0x18UL });
+            File.WriteAllText(Path.Combine(crashes, "Crash_1", "Player.log"), CrashLogTests.Sample);
+            clock.Advance(TimeSpan.FromMinutes(12));
+
+            HintDotClient next = Client(HintDotMode.Anonymous, crashFolder: Path.Combine(crashes, "Crash_2"));
+            Dictionary<string, object> end = RecoveredEnd(next);
+            Dictionary<string, object> crash = Queued(next).Single(e => (string)e["name"] == "crash");
+
+            Assert.That(Props(end)["cause"], Is.EqualTo("crash"));
+            Assert.That(Props(end).Keys.Where(k => k.StartsWith("crash_")), Is.Empty, "the crash event holds the details");
+            Assert.That(crash["session_id"], Is.EqualTo(end["session_id"]));
+            Assert.That((long)crash["seq"], Is.EqualTo((long)end["seq"] + 1), "after the session's end");
+            Assert.That(crash["client_timestamp"], Is.EqualTo(HintDotEvent.Iso(crashAt)));
+            Dictionary<string, object> props = Props(crash);
+            Assert.That(props["code"], Is.EqualTo("0xC0000005"));
+            Assert.That(props["module"], Is.EqualTo("d3d11.dll"));
+            Assert.That(props["offset"], Is.EqualTo("0x2F41A"));
+            Assert.That(props["access"], Is.EqualTo("write"));
+            Assert.That(props["address"], Is.EqualTo("0x18"));
+            Assert.That((string)crash["stack"], Does.StartWith("KERNELBASE RaiseException"));
+            Assert.That((string)crash["log"], Does.EndWith("Forcing a crash -- Intentionally Dereferencing NULL pointer"));
+        }
+
+        [Test]
+        public void ACrashReportWithoutItsLogStillDescribesTheCrash()
+        {
+            string crashes = Path.Combine(temp.Path, "Crashes");
+            HintDotClient crashed = Client(HintDotMode.Anonymous);
+            crashed.Start();
+            DumpFile.Write(Path.Combine(crashes, "Crash_1", "crash.dmp"), clock.UtcNow.AddSeconds(5), 0xC00000FD, 1,
+                new ulong[0]);
+            clock.Advance(TimeSpan.FromMinutes(1));
+
+            HintDotClient next = Client(HintDotMode.Anonymous, crashFolder: crashes);
+            next.Start();
+            Dictionary<string, object> crash = Queued(next).Single(e => (string)e["name"] == "crash");
+
+            Assert.That(Props(crash)["code"], Is.EqualTo("0xC00000FD"));
+            Assert.That(crash.ContainsKey("stack"), Is.False);
+            Assert.That(crash.ContainsKey("log"), Is.False);
+        }
+
+        [Test]
+        public void ASessionKilledWhileFrozenEndsAsAHangFromTheLastTick()
+        {
+            HintDotClient frozen = Client(HintDotMode.Anonymous, watchHangs: true);
+            frozen.Start();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            frozen.Tick();
+            DateTime lastTick = clock.UtcNow;
+            for (int i = 0; i < 6; i++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                frozen.Hangs.Check();
+            }
+
+            clock.Advance(TimeSpan.FromMinutes(5));
+            Dictionary<string, object> end = RecoveredEnd(Client(HintDotMode.Anonymous));
+
+            Assert.That(Props(end)["cause"], Is.EqualTo("hang"));
+            Assert.That(Props(end)["stalled_at"], Is.EqualTo(HintDotEvent.Iso(lastTick)));
+        }
+
+        [Test]
+        public void AFreezeTheGameCameBackFromIsForgotten()
+        {
+            HintDotClient game = Client(HintDotMode.Anonymous, watchHangs: true);
+            game.Start();
+            for (int i = 0; i < 6; i++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                game.Hangs.Check();
+            }
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+            game.Tick();
+            clock.Advance(TimeSpan.FromSeconds(1));
+
+            Assert.That(Props(RecoveredEnd(Client(HintDotMode.Anonymous)))["cause"], Is.EqualTo("unknown"));
+        }
+
+        [Test]
+        public void TheEditorWatchesNoFreezes()
+        {
+            HintDotClient editor = Client(HintDotMode.Anonymous);
+            editor.Start();
+
+            Assert.That(editor.Hangs, Is.Null);
+        }
+
+        [Test]
+        public void AProperQuitLeavesNothingToRecover()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+
+            Assert.That(Names(Queued(next)), Is.EqualTo(new[] { "session_start", "session_end", "session_start" }));
+        }
+
+        [Test]
+        public void ANewVersionIsReportedOnceWithThePreviousOne()
+        {
+            HintDotClient old = Client(HintDotMode.Anonymous, "1.0.0");
+            old.Start();
+            old.Quit();
+
+            HintDotClient updated = Client(HintDotMode.Anonymous, "1.1.0");
+            updated.Start();
+            updated.Quit();
+            HintDotClient again = Client(HintDotMode.Anonymous, "1.1.0");
+            again.Start();
+
+            List<Dictionary<string, object>> updates = Queued(again).Where(e => (string)e["name"] == "app_update").ToList();
+            Assert.That(updates, Has.Count.EqualTo(1));
+            Assert.That(Props(updates[0])["previous_version"], Is.EqualTo("1.0.0"));
+            Assert.That(updates[0]["app_version"], Is.EqualTo("1.1.0"));
+        }
+
+        [Test]
+        public void ANewBuildOfTheSameVersionIsAnUpdate()
+        {
+            HintDotClient old = Client(HintDotMode.Anonymous, build: "a");
+            old.Start();
+            old.Quit();
+
+            HintDotClient rebuilt = Client(HintDotMode.Anonymous, build: "b");
+            rebuilt.Start();
+
+            Assert.That(Names(Queued(rebuilt)).Count(name => name == "app_update"), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void TheEditorBetweenTwoRunsOfOneBuildIsNoUpdate()
+        {
+            foreach (string build in new[] { "a", string.Empty, "a", string.Empty })
+            {
+                HintDotClient run = Client(HintDotMode.Anonymous, build: build);
+                run.Start();
+                run.Quit();
+            }
+            HintDotClient last = Client(HintDotMode.Anonymous, build: "a");
+            last.Start();
+
+            Assert.That(Names(Queued(last)), Has.No.Member("app_update"));
+        }
+
+        [Test]
+        public void TheEditorStillReportsANewVersion()
+        {
+            HintDotClient old = Client(HintDotMode.Anonymous, "1.0.0", build: string.Empty);
+            old.Start();
+            old.Quit();
+
+            HintDotClient updated = Client(HintDotMode.Anonymous, "1.1.0", build: string.Empty);
+            updated.Start();
+
+            Assert.That(Names(Queued(updated)).Count(name => name == "app_update"), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void AnErrorIsReportedOncePerSession()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int i = 0; i < 3; i++)
+            {
+                client.ReportError("NullReferenceException", "Object reference not set", "at Player.Update ()");
+            }
+
+            for (int i = 0; i < 60; i++)
+            {
+                client.ReportError("Exception" + i, "distinct", "");
+            }
+
+            List<Dictionary<string, object>> errors = Queued(client).Where(e => (string)e["name"] == "error").ToList();
+            Assert.That(errors, Has.Count.EqualTo(ErrorFilter.MaxPerSession));
+            Assert.That(Props(errors[0])["type"], Is.EqualTo("NullReferenceException"));
+            Assert.That(errors[0]["stack"], Is.EqualTo("at Player.Update ()"), "the stack has its own field");
+            Assert.That(Props(errors[0]), Does.Not.ContainKey("stack"));
+            Assert.That(errors[1], Does.Not.ContainKey("stack"), "an empty stack is not sent");
+            var frame = (Dictionary<string, object>)((List<object>)errors[0]["frames"]).Single();
+            Assert.That(frame["function"], Is.EqualTo("Player.Update"));
+            Assert.That(frame["in_app"], Is.EqualTo(true), "the server groups by the frames");
+            Assert.That(errors[1], Does.Not.ContainKey("frames"), "no stack, no frames");
+
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            client.ReportError("NullReferenceException", "Object reference not set", "at Player.Update ()");
+            Assert.That(Queued(client).Count(e => (string)e["name"] == "error"), Is.EqualTo(ErrorFilter.MaxPerSession + 1),
+                "a new session reports it again");
+        }
+
+        [Test]
+        public void AnErrorIsToldApartByItsGameFrameNotItsMessage()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            string equip = "Game.Inventory.Equip (Game.Item item) (at Assets/Inventory.cs:118)";
+            client.ReportError("IndexOutOfRangeException", "Index 5 out of range", equip);
+            client.ReportError("IndexOutOfRangeException", "Index 6 out of range", equip);
+            client.ReportError("IndexOutOfRangeException", "Index 5 out of range", "Game.Shop.Buy ()");
+            client.ReportError("ArgumentException", "Index 5 out of range", equip);
+            client.ReportError("Exception", "no game frame in slot 3", "UnityEngine.Object.Instantiate ()");
+            client.ReportError("Exception", "no game frame in slot 4", "UnityEngine.Object.Instantiate ()");
+            client.ReportError("Exception", "another without one", "UnityEngine.Object.Instantiate ()");
+
+            List<Dictionary<string, object>> errors = Queued(client).Where(e => (string)e["name"] == "error").ToList();
+            Assert.That(errors.Select(e => Props(e)["message"]), Is.EqualTo(new[]
+            {
+                "Index 5 out of range", "Index 5 out of range", "Index 5 out of range", "no game frame in slot 3",
+                "another without one",
+            }), "the same frame is one error, another frame or type is another, no frame falls back to the masked message");
+        }
+
+        [Test]
+        public void ALongStackIsKeptUpToItsOwnLimit()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            string frame = "at Inventory.Equip (Item item) (at Assets/Inventory.cs:118)\n";
+            string stack = string.Concat(Enumerable.Repeat(frame, 400));
+            client.ReportError("NullReferenceException", "Object reference not set", stack);
+
+            Dictionary<string, object> error = Queued(client).Single(e => (string)e["name"] == "error");
+            Assert.That(((string)error["stack"]).Length, Is.EqualTo(EventRules.MaxStackLength));
+            Assert.That(stack, Does.StartWith((string)error["stack"]));
+        }
+
+        [Test]
+        public void ErrorsCanBeSwitchedOff()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, errors: false);
+            client.Start();
+            client.ReportError("Exception", "boom", "");
+
+            Assert.That(Names(Queued(client)), Does.Not.Contain("error"));
+        }
+
+        [Test]
+        public void AnInvalidEventIsDroppedWithAWarning()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Track("boss defeated");
+
+            Assert.That(Names(Queued(client)), Is.EqualTo(new[] { "session_start" }));
+            Assert.That(log.Warnings, Has.Some.Contains("boss defeated"));
+        }
+
+        [Test]
+        public void TheQueueIsSentAtStartAndOnFocusLoss()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "leftovers and the new session go at once");
+            transport.Answer(new HttpResult(202));
+
+            client.Track("level_start");
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "the interval has not passed");
+
+            client.OnFocus(false);
+            Assert.That(transport.Requests, Has.Count.EqualTo(2), "focus loss sends without a tick");
+            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
+            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "level_start", "heartbeat" }));
+        }
+
+        [Test]
+        public void AFocusedSessionThatSendsNothingSendsAHeartbeatEveryInterval()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            clock.Advance(HintDotClient.HeartbeatInterval - TimeSpan.FromSeconds(1));
+            client.Tick();
+            Assert.That(Names(Queued(client)), Is.EqualTo(new[] { "session_start" }));
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+            client.Tick();
+            clock.Advance(TimeSpan.FromSeconds(10));
+            client.Track("level_start");
+            clock.Advance(HintDotClient.HeartbeatInterval - TimeSpan.FromSeconds(1));
+            client.Tick();
+            Assert.That(Names(Queued(client)), Is.EqualTo(new[] { "session_start", "heartbeat", "level_start" }),
+                "an event resets the interval");
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+            client.Tick();
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "heartbeat", "level_start", "heartbeat" }));
+            Assert.That(Props(events[1])["focused"], Is.EqualTo(true));
+            Assert.That(events[3]["session_id"], Is.EqualTo(events[0]["session_id"]));
+            Assert.That(events[3]["seq"], Is.EqualTo(3L));
+        }
+
+        [Test]
+        public void AHeartbeatIsSentAtOnceNotAtTheNextInterval()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Tick();
+            transport.Answer(new HttpResult(202));
+            int before = transport.Requests.Count;
+
+            clock.Advance(HintDotClient.HeartbeatInterval);
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(before + 1));
+            Assert.That(Names(transport.Events(before)), Is.EqualTo(new[] { "heartbeat" }));
+        }
+
+        [Test]
+        public void StepsAwayOnceAndComesBackAtOnce()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.OnFocus(false);
+            client.OnPause(true);
+            clock.Advance(TimeSpan.FromMinutes(5));
+            client.Tick();
+            client.OnFocus(true);
+            Assert.That(Names(Queued(client)), Is.EqualTo(new[] { "session_start", "heartbeat" }),
+                "losing focus and pausing is one absence, and a paused game sends no keep-alive");
+
+            client.OnPause(false);
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "heartbeat", "heartbeat" }));
+            Assert.That(Props(events[1])["focused"], Is.EqualTo(false));
+            Assert.That(Props(events[2])["focused"], Is.EqualTo(true), "back: said at once");
+        }
+
+        [Test]
+        public void SendsNoHeartbeatOfflineButBeforeConsent()
+        {
+            bool online = false;
+            HintDotClient offline = Client(HintDotMode.Anonymous, isOnline: () => online);
+            offline.Start();
+            clock.Advance(TimeSpan.FromMinutes(2));
+            offline.Tick();
+            Assert.That(Names(Queued(offline)), Is.EqualTo(new[] { "session_start" }), "it would arrive late");
+            online = true;
+            offline.Tick();
+            Assert.That(Names(Queued(offline)), Is.EqualTo(new[] { "session_start", "heartbeat" }));
+            offline.Quit();
+
+            temp.Dispose();
+            temp = new TempDir();
+            HintDotClient waiting = Client(HintDotMode.Full);
+            waiting.Start();
+            clock.Advance(TimeSpan.FromMinutes(2));
+            waiting.Tick();
+            Assert.That(Names(Queued(waiting)), Is.EqualTo(new[] { "session_start", "heartbeat" }),
+                "the anonymous session before the answer is played too");
+        }
+
+        [Test]
+        public void EachKeyHasItsOwnFolder()
+        {
+            HintDotClient one = Client(HintDotMode.Anonymous);
+            var other = new HintDotClient(new HintDotConfig { ApiKey = "other", Endpoint = "http://localhost:8080" },
+                new HintDotHost { Transport = transport, DataDirectory = temp.Path, BackgroundWrites = false });
+
+            Assert.That(one.Directory, Is.Not.EqualTo(other.Directory));
+            Assert.That(one.Directory, Does.StartWith(Path.Combine(temp.Path, "hintdot")));
+        }
+
+        [Test]
+        public void TheBackgroundWriterPutsEventsOnDisk()
+        {
+            var client = new HintDotClient(
+                new HintDotConfig { ApiKey = "key", Endpoint = "http://localhost:8080", Mode = HintDotMode.Anonymous },
+                new HintDotHost { Clock = clock, Transport = transport, DataDirectory = temp.Path, BackgroundWrites = true });
+            client.Start();
+            client.Track("level_start");
+            string current = Path.Combine(client.Directory, "queue", "current.ndjson");
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && (!File.Exists(current) || File.ReadAllLines(current).Length < 2))
+            {
+                System.Threading.Thread.Sleep(20);
+            }
+
+            Assert.That(File.ReadAllLines(current), Has.Length.EqualTo(2));
+            client.Quit();
+            Assert.That(File.ReadAllLines(current), Has.Length.EqualTo(3), "session_end written at quit");
+        }
+
+        /* Scenario A2. */
+        [Test]
+        public void TheConstructorRefusesAMissingKeyEndpointTransportOrFolder()
+        {
+            var host = new HintDotHost { Transport = transport, DataDirectory = temp.Path };
+            Assert.Throws<ArgumentException>(() => new HintDotClient(new HintDotConfig { Endpoint = "http://x" }, host));
+            Assert.Throws<ArgumentException>(() => new HintDotClient(new HintDotConfig { ApiKey = "key" }, host));
+            Assert.Throws<ArgumentException>(() => new HintDotClient(
+                new HintDotConfig { ApiKey = "key", Endpoint = "http://x" }, new HintDotHost { DataDirectory = temp.Path }));
+            Assert.Throws<ArgumentException>(() => new HintDotClient(
+                new HintDotConfig { ApiKey = "key", Endpoint = "http://x" }, new HintDotHost { Transport = transport }));
+        }
+
+        /* Scenario A3. */
+        [Test]
+        public void QuitEndsTheSessionAndLaterCallsAreIgnored()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            first.Quit();
+            first.Track("after");
+            first.ReportError("Exception", "after", "");
+            first.SetConsent(false);
+            first.Tick();
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "session_end", "session_start" }),
+                "one end, nothing after the quit, the refusal ignored");
+            Dictionary<string, object> end = Props(events[1]);
+            Assert.That(end["reason"], Is.EqualTo("quit"));
+            Assert.That(end["duration_ms"], Is.EqualTo(3000L));
+        }
+
+        /* Scenario C5. */
+        [Test]
+        public void AnonymousConsentKeepsTheOpenSession()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.SetConsent(true);
+            client.Track("a");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "a" }));
+            Assert.That(events.Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1));
+            Assert.That(events.Any(e => e.ContainsKey("install_id")), Is.False, "anonymous stays anonymous");
+        }
+
+        /* Scenario E4. */
+        [Test]
+        public void MoreThanFiftyDistinctErrorsInASessionAreCapped()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int i = 0; i < 60; i++)
+            {
+                client.ReportError("Error" + i, "boom", "");
+            }
+
+            Assert.That(Names(Queued(client)).Count(n => n == "error"), Is.EqualTo(ErrorFilter.MaxPerSession));
+        }
+
+        /* Scenario H1. */
+        [Test]
+        public void AnUnreadableStateFileIsResetWithAWarning()
+        {
+            HintDotClient first = Client(HintDotMode.Full);
+            first.Start();
+            first.SetConsent(true);
+            first.Quit();
+            File.WriteAllText(Path.Combine(first.Directory, "state.json"), "{not json");
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+
+            Assert.That(next.Consent, Is.EqualTo(HintDotConsent.Unknown), "asks the player again");
+            Assert.That(log.Warnings, Has.Some.Contains("unreadable"));
+        }
+
+        /* Scenario H2: analytics never breaks the game, even when nothing can be written. */
+        [Test]
+        public void AnUnwritableDataFolderNeverThrowsAndSaysWhy()
+        {
+            Directory.CreateDirectory(temp.Path);
+            string blocker = Path.Combine(temp.Path, "not-a-folder");
+            File.WriteAllText(blocker, "a file where the data folder should be");
+            var client = new HintDotClient(
+                new HintDotConfig { ApiKey = "key", Endpoint = "http://localhost:8080", Mode = HintDotMode.Anonymous },
+                new HintDotHost { Clock = clock, Transport = transport, DataDirectory = blocker, Log = log, BackgroundWrites = false });
+
+            Assert.DoesNotThrow(() =>
+            {
+                client.Start();
+                client.Track("level_start");
+                client.ReportError("Exception", "boom", "Game.Inventory.Equip ()");
+                clock.Advance(TimeSpan.FromMinutes(1));
+                client.Tick();
+                client.Flush();
+                client.Tick();
+                client.Quit();
+            });
+            Assert.That(log.Warnings, Is.Not.Empty, "the developer sees why nothing is stored");
+        }
+
+        /* Scenario S7: the player moves the system clock back during a session. */
+        [Test]
+        public void TheDeviceClockGoingBackNeitherEndsTheSessionNorCountsNegativeTime()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            clock.Advance(TimeSpan.FromSeconds(10));
+            first.Tick();
+            clock.Advance(TimeSpan.FromHours(-1));
+            first.Tick();
+            first.Track("after_the_jump");
+            clock.Advance(TimeSpan.FromSeconds(5));
+            first.Tick();
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "after_the_jump", "session_end", "session_start" }),
+                "one session: the jump is not a timeout");
+            Assert.That(events.Take(3).Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1));
+            Assert.That(events.Take(3).Select(e => e["seq"]), Is.EqualTo(new object[] { 0L, 1L, 2L }), "the order survives the jump");
+            Dictionary<string, object> end = Props(events[2]);
+            Assert.That((long)end["engaged_ms"], Is.GreaterThanOrEqualTo(0L));
+            Assert.That((long)end["duration_ms"], Is.GreaterThanOrEqualTo(0L));
+        }
+    }
+}

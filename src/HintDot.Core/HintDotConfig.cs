@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+
+namespace HintDotSdk.Core
+{
+    /// <summary>How the SDK identifies the player.</summary>
+    public enum HintDotMode
+    {
+        /// <summary>
+        /// Anonymous from the start, as <see cref="Anonymous"/>. An install id once the player agrees
+        /// (retention and returning players), dropped again when they withdraw.
+        /// </summary>
+        Full,
+
+        /// <summary>
+        /// Never an identifier on the device, whatever the player answers: the server counts players
+        /// by a salted hash. No retention.
+        /// </summary>
+        Anonymous,
+    }
+
+    /// <summary>What the developer configures and what the game reports about itself.</summary>
+    public sealed class HintDotConfig
+    {
+        /// <summary>The app's ingestion key from the dashboard.</summary>
+        public string ApiKey;
+
+        /// <summary>The service's base URL, <c>https://api.hintdot.com</c>.</summary>
+        public string Endpoint;
+
+        /// <summary>The identification mode.</summary>
+        public HintDotMode Mode = HintDotMode.Full;
+
+        /// <summary>The game's version (<c>Application.version</c>).</summary>
+        public string AppVersion = string.Empty;
+
+        /// <summary>
+        /// The build id (<c>Application.buildGUID</c>). A change with the same version is an update too.
+        /// Empty when unknown (the Editor): then only the version decides, and the last known build is kept.
+        /// </summary>
+        public string Build = string.Empty;
+
+        /// <summary>The platform tag: <c>windows</c>, <c>macos</c> or <c>linux</c>.</summary>
+        public string Platform = string.Empty;
+
+        /// <summary>The SDK and its version, <c>unity/0.1.0</c>.</summary>
+        public string Sdk = string.Empty;
+
+        /// <summary>The game engine's name in lower case (<c>unity</c>), sent on every event. Empty when unknown.</summary>
+        public string Engine = string.Empty;
+
+        /// <summary>The engine's version as it reports it (<c>Application.unityVersion</c>), sent on every event.</summary>
+        public string EngineVersion = string.Empty;
+
+        /// <summary>True in the Editor and development builds: hidden in reports, sent every 2 seconds.</summary>
+        public bool Debug;
+
+        /// <summary>Whether unhandled exceptions become <c>error</c> events.</summary>
+        public bool ReportErrors = true;
+    }
+
+    /// <summary>
+    /// What the SDK needs from its surroundings. The Unity layer passes Unity's. Tests pass fakes.
+    /// </summary>
+    public sealed class HintDotHost
+    {
+        /// <summary>The device clock.</summary>
+        public IClock Clock = SystemClock.Instance;
+
+        /// <summary>Sends requests.</summary>
+        public ITransport Transport;
+
+        /// <summary>False while the device has no network at all (<c>internetReachability</c>).</summary>
+        public Func<bool> IsOnline = () => true;
+
+        /// <summary>
+        /// The root for the SDK's files (<c>Application.persistentDataPath</c>). The SDK uses
+        /// <c>hintdot/&lt;key hash&gt;/</c> inside it.
+        /// </summary>
+        public string DataDirectory;
+
+        /// <summary>Where warnings go.</summary>
+        public ILog Log = NullLog.Instance;
+
+        /// <summary>
+        /// The hardware and OS properties for <c>session_start</c> (<c>os_version</c>, <c>cpu</c>,
+        /// <c>gpu</c> …). Called once per session, on the thread that starts it.
+        /// </summary>
+        public Func<IDictionary<string, object>> DeviceProps = () => new Dictionary<string, object>();
+
+        /// <summary>The backoff jitter.</summary>
+        public Random Random = new Random();
+
+        /// <summary>
+        /// True to write queued events to disk on a background thread. False writes them at each
+        /// <see cref="HintDotClient.Tick"/>, which tests rely on.
+        /// </summary>
+        public bool BackgroundWrites = true;
+
+        /// <summary>
+        /// The folder Unity's crash handler writes this run's report to
+        /// (<c>UnityEngine.Windows.CrashReporting.crashReportFolder</c>), read when a session was left open
+        /// to tell a crash from a kill. <c>null</c> where there is none (other platforms, the Editor).
+        /// </summary>
+        public string CrashFolder;
+
+        /// <summary>
+        /// True to watch for freezes (<see cref="HangWatch"/>). False in the Editor, where breakpoints and
+        /// domain reloads stop the main thread on purpose. The watch runs on its own thread only when
+        /// <see cref="BackgroundWrites"/> is on. Tests call <see cref="HangWatch.Check"/> by hand.
+        /// </summary>
+        public bool WatchHangs;
+    }
+}

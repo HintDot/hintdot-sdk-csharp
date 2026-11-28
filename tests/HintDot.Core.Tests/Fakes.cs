@@ -1,0 +1,135 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using HintDotSdk.Core;
+
+namespace HintDotSdk.Core.Tests
+{
+    /* A clock the test moves by hand. */
+    internal sealed class FakeClock : IClock
+    {
+        public DateTime UtcNow { get; set; } = new DateTime(2026, 11, 21, 12, 0, 0, DateTimeKind.Utc);
+
+        public void Advance(TimeSpan by)
+        {
+            UtcNow += by;
+        }
+    }
+
+    /* Collects warnings. */
+    internal sealed class ListLog : ILog
+    {
+        public readonly List<string> Warnings = new List<string>();
+
+        public void Warn(string message)
+        {
+            lock (Warnings)
+            {
+                Warnings.Add(message);
+            }
+        }
+    }
+
+    /*
+     * Records requests. Answers each with the next queued result at once, or holds it until
+     * Answer() when Deferred.
+     */
+    internal sealed class FakeTransport : ITransport
+    {
+        public readonly List<(string Url, string Body)> Requests = new List<(string, string)>();
+        public readonly Queue<HttpResult> Results = new Queue<HttpResult>();
+        public bool Deferred;
+        private Action<HttpResult> waiting;
+
+        public void Post(string url, string json, Action<HttpResult> done)
+        {
+            Requests.Add((url, json));
+            if (Deferred)
+            {
+                waiting = done;
+                return;
+            }
+
+            done(Results.Count > 0 ? Results.Dequeue() : new HttpResult(202));
+        }
+
+        public void Answer(HttpResult result)
+        {
+            Action<HttpResult> done = waiting;
+            waiting = null;
+            done(result);
+        }
+
+        /* The events of request i, parsed. */
+        public List<Dictionary<string, object>> Events(int i)
+        {
+            var body = (Dictionary<string, object>)JsonReader.Parse(Requests[i].Body);
+            return ((List<object>)body["events"]).Cast<Dictionary<string, object>>().ToList();
+        }
+
+        public Dictionary<string, object> Body(int i)
+        {
+            return (Dictionary<string, object>)JsonReader.Parse(Requests[i].Body);
+        }
+    }
+
+    /* A fresh folder under the system temp, deleted after the test. */
+    internal sealed class TempDir : IDisposable
+    {
+        public readonly string Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "hintdot-core-tests",
+            Guid.NewGuid().ToString("N"));
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Path))
+            {
+                Directory.Delete(Path, true);
+            }
+        }
+    }
+
+    internal static class QueueFiles
+    {
+        /* Every queued event in order: sealed batches by name, then the batch being filled. */
+        public static List<Dictionary<string, object>> Read(string queueDir)
+        {
+            var events = new List<Dictionary<string, object>>();
+            if (!Directory.Exists(queueDir))
+            {
+                return events;
+            }
+
+            List<string> files = Directory.GetFiles(queueDir, "*.ndjson")
+                .Where(f => System.IO.Path.GetFileName(f) != "current.ndjson")
+                .OrderBy(f => System.IO.Path.GetFileName(f), StringComparer.Ordinal).ToList();
+            string current = System.IO.Path.Combine(queueDir, "current.ndjson");
+            if (File.Exists(current))
+            {
+                files.Add(current);
+            }
+
+            foreach (string file in files)
+            {
+                foreach (string line in File.ReadAllLines(file))
+                {
+                    Dictionary<string, object> parsed = JsonReader.TryParseObject(line);
+                    if (parsed != null)
+                    {
+                        events.Add(parsed);
+                    }
+                }
+            }
+
+            return events;
+        }
+
+        public static string[] Sealed(string queueDir)
+        {
+            return Directory.Exists(queueDir)
+                ? Directory.GetFiles(queueDir, "*.ndjson").Select(System.IO.Path.GetFileName)
+                    .Where(n => n != "current.ndjson").OrderBy(n => n, StringComparer.Ordinal).ToArray()
+                : new string[0];
+        }
+    }
+}

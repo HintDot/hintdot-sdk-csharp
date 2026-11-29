@@ -162,7 +162,16 @@ namespace HintDotSdk.Core
                         queue.Delete(file);
                         break;
                     case SendAction.Split:
-                        if (!queue.Split(file))
+                        SplitOutcome outcome = queue.Split(file);
+                        if (outcome == SplitOutcome.Failed)
+                        {
+                            /* The batch stays whole: it is split at a later attempt, after a pause as for a failed send. */
+                            failures++;
+                            backoffUntil = now + SendPolicy.Backoff(failures, random);
+                            return;
+                        }
+
+                        if (outcome == SplitOutcome.SingleEvent)
                         {
                             log.Warn("An event is larger than the server accepts (HTTP 413); it was dropped.");
                             queue.Delete(file);

@@ -19,8 +19,14 @@ namespace HintDotSdk.Core
     /// <para>
     /// <see cref="Append"/> only buffers in memory and is cheap on any thread. <see cref="Persist"/>
     /// writes the buffer, and every other operation persists first. A line torn by a crash is skipped
-    /// on read. The folder is capped by <see cref="MaxAge"/> and by a size, the oldest files dropped
-    /// first. Nothing is written to disk before the first event, so an empty queue leaves no folder.
+    /// on read. The folder is capped by <see cref="MaxAge"/> and by a size, the oldest files losing their
+    /// events first, all but the essential ones (<see cref="IsEssential"/>). Nothing is written to disk before the first event, so an empty queue leaves no folder.
+    /// </para>
+    /// <para>
+    /// A file that cannot be deleted stays on disk and in the queue's view of it, so a reopened queue
+    /// sees what this one saw. A batch the queue is done with (sent, dropped) is never returned again:
+    /// a <c>.done</c> marker beside it says so after a restart, and the deletion is retried later. A copy
+    /// (a kept batch, a split half) whose original is still on disk is never sent: the original is.
     /// </para>
     /// <para>Thread-safe: every member takes one lock.</para>
     /// </remarks>
@@ -38,13 +44,23 @@ namespace HintDotSdk.Core
         private const string CurrentName = "current.ndjson";
         private const string Extension = ".ndjson";
 
+        /* Marks a batch that holds only essential events after the size cap made room from it. */
+        private const string KeptSuffix = "-k";
+
+        /* Beside a batch the queue is done with but could not delete: it is never sent again. */
+        private const string DoneExtension = ".done";
+
         private readonly string directory;
         private readonly IClock clock;
         private readonly ILog log;
         private readonly long maxBytes;
+        private readonly Action<string> deleteFile;
         private readonly object gate = new object();
         private readonly List<string> pending = new List<string>();
         private long pendingBytes;
+
+        /* Batches the queue is done with whose file is still on disk. */
+        private readonly HashSet<string> done = new HashSet<string>(StringComparer.Ordinal);
 
         /* Loaded from the folder on first use. */
         private List<SealedFile> sealedFiles;
@@ -57,20 +73,38 @@ namespace HintDotSdk.Core
         /// <param name="log">told about dropped files and torn lines</param>
         /// <param name="maxBytes">the size cap. <see cref="DefaultMaxBytes"/> outside tests</param>
         public EventQueue(string directory, IClock clock, ILog log, long maxBytes = DefaultMaxBytes)
+            : this(directory, clock, log, maxBytes, File.Delete)
+        {
+        }
+
+        /* Tests pass a deleteFile that fails for chosen files, as a file another process holds open. */
+        internal EventQueue(string directory, IClock clock, ILog log, long maxBytes, Action<string> deleteFile)
         {
             this.directory = directory;
             this.clock = clock;
             this.log = log;
             this.maxBytes = maxBytes;
+            this.deleteFile = deleteFile;
+        }
+
+        /// <summary>
+        /// True for the events the size cap never drops (<c>session_start</c>, <c>session_end</c>,
+        /// <c>crash</c>): retention, session length and crashes are built from them, and they are a few
+        /// small lines a session.
+        /// </summary>
+        public static bool IsEssential(string name)
+        {
+            return name == "session_start" || name == "session_end" || name == HintDotClient.CrashEvent;
         }
 
         /// <summary>
         /// Queues one event line. When the folder would grow past the size cap, the oldest sealed
-        /// files are dropped first, unless <paramref name="essential"/>: <c>session_start</c> and
-        /// <c>session_end</c>, which retention and session length are built from, never cause a drop.
+        /// batches lose their other events first, keeping the essential ones (<see cref="IsEssential"/>).
+        /// An essential event never makes room. Either is always queued: past the cap when only essential
+        /// events and the batch being filled are left.
         /// </summary>
         /// <param name="json">one JSON object without line breaks (<see cref="HintDotEvent.ToJson"/>)</param>
-        /// <param name="essential">true for session events</param>
+        /// <param name="essential">the event is essential (<see cref="IsEssential"/> of its name)</param>
         public void Append(string json, bool essential)
         {
             lock (gate)
@@ -115,27 +149,35 @@ namespace HintDotSdk.Core
         /// <summary>
         /// The oldest sealed batch, or <c>null</c> when none waits. Files past <see cref="MaxAge"/> and
         /// files with no readable line are deleted on the way. Torn lines are left out of
-        /// <see cref="QueuedFile.Lines"/>.
+        /// <see cref="QueuedFile.Lines"/>. Also <c>null</c>, keeping the file, when the oldest one cannot
+        /// be read: the next attempt tries it again. Files the queue is done with but could not delete
+        /// are deleted on the way when they can be.
         /// </summary>
         public QueuedFile Oldest()
         {
             lock (gate)
             {
                 Load();
-                while (sealedFiles.Count > 0)
+                SweepLocked();
+                SealedFile file;
+                while ((file = sealedFiles.Find(f => IsLive(f.Name))) != null)
                 {
-                    SealedFile file = sealedFiles[0];
                     if (TooOld(file.Name))
                     {
                         log.Warn("Dropped queued events older than " + MaxAge.Days + " days (" + file.Name + ").");
-                        DeleteLocked(file.Name);
+                        RetireLocked(file.Name);
                         continue;
                     }
 
                     List<string> lines = ReadLines(file.Name);
+                    if (lines == null)
+                    {
+                        return null;
+                    }
+
                     if (lines.Count == 0)
                     {
-                        DeleteLocked(file.Name);
+                        RetireLocked(file.Name);
                         continue;
                     }
 
@@ -146,13 +188,17 @@ namespace HintDotSdk.Core
             }
         }
 
-        /// <summary>Deletes a sent or rejected batch. A batch already gone is ignored.</summary>
+        /// <summary>
+        /// Deletes a sent or rejected batch. A batch already gone is ignored. A batch that cannot be
+        /// deleted is never returned again, also after a restart unless its marker cannot be written
+        /// either. Its deletion is retried by <see cref="Oldest"/>.
+        /// </summary>
         public void Delete(QueuedFile file)
         {
             lock (gate)
             {
                 Load();
-                DeleteLocked(file.Name);
+                RetireLocked(file.Name);
             }
         }
 
@@ -160,15 +206,24 @@ namespace HintDotSdk.Core
         /// Replaces a batch the server found too large with its two halves, in the same place of the
         /// order.
         /// </summary>
-        /// <returns><c>false</c>, leaving the file as it is, when it holds a single event</returns>
-        public bool Split(QueuedFile file)
+        /// <returns>
+        /// <see cref="SplitOutcome.SingleEvent"/>, leaving the file as it is, when it holds a single event.
+        /// <see cref="SplitOutcome.Failed"/>, leaving the file as it is and no half to be sent beside it,
+        /// when a half could not be written or the file could not be deleted
+        /// </returns>
+        public SplitOutcome Split(QueuedFile file)
         {
             lock (gate)
             {
                 Load();
                 if (file.Lines.Count < 2)
                 {
-                    return false;
+                    return SplitOutcome.SingleEvent;
+                }
+
+                if (!DeleteCopiesLocked(file.Name))
+                {
+                    return SplitOutcome.Failed;
                 }
 
                 string stem = Path.GetFileNameWithoutExtension(file.Name);
@@ -181,46 +236,77 @@ namespace HintDotSdk.Core
                 }
 
                 /* Both halves are written before the original goes: a crash in between resends, never loses. */
-                AddSealed(stem + "-a" + Extension, first);
-                AddSealed(stem + "-b" + Extension, second);
-                DeleteLocked(file.Name);
-                return true;
+                string firstName = stem + "-a" + Extension;
+                string secondName = stem + "-b" + Extension;
+                if (!TryAddSealed(firstName, first))
+                {
+                    return SplitOutcome.Failed;
+                }
+
+                if (!TryAddSealed(secondName, second))
+                {
+                    /* The original stays the one copy: a first half beside it would be sent twice. */
+                    DeleteLocked(firstName);
+                    return SplitOutcome.Failed;
+                }
+
+                if (!DeleteLocked(file.Name))
+                {
+                    /* The original stays the one copy. A half left on disk is not sent while the original is there. */
+                    DeleteLocked(firstName);
+                    DeleteLocked(secondName);
+                    return SplitOutcome.Failed;
+                }
+
+                return SplitOutcome.Split;
             }
         }
 
-        /// <summary>Deletes every queued event, buffered or on disk: the player said no.</summary>
+        /// <summary>
+        /// Deletes every queued event, buffered or on disk: the player said no. A file that cannot be
+        /// deleted is never sent: a batch is marked done, the batch being filled is emptied.
+        /// </summary>
         public void Clear()
         {
             lock (gate)
             {
                 pending.Clear();
                 pendingBytes = 0;
-                if (Directory.Exists(directory))
-                {
-                    foreach (string path in Directory.GetFiles(directory, "*" + Extension))
-                    {
-                        TryDelete(path);
-                    }
-                }
-
-                sealedFiles = new List<SealedFile>();
+                Load();
                 currentLines = 0;
                 currentBytes = 0;
                 currentEndsCleanly = true;
+                if (!Directory.Exists(directory))
+                {
+                    return;
+                }
+
+                string current = Path.Combine(directory, CurrentName);
+                if (File.Exists(current) && !TryDelete(current))
+                {
+                    EmptyCurrent(current);
+                }
+
+                foreach (SealedFile file in sealedFiles.ToArray())
+                {
+                    RetireLocked(file.Name);
+                }
             }
         }
 
-        /// <summary>True when a sealed batch waits. Does not read the files.</summary>
+        /// <summary>True when a sealed batch waits to be sent. Does not read the files.</summary>
         public bool HasSealed()
         {
             lock (gate)
             {
                 Load();
-                return sealedFiles.Count > 0;
+                return sealedFiles.Exists(file => IsLive(file.Name));
             }
         }
 
-        /// <summary>The number of events queued, buffered ones included. Reads the folder.</summary>
+        /// <summary>
+        /// The number of events queued to be sent, buffered ones included. Reads the folder.
+        /// </summary>
         public int Count()
         {
             lock (gate)
@@ -229,7 +315,10 @@ namespace HintDotSdk.Core
                 int count = currentLines + pending.Count;
                 foreach (SealedFile file in sealedFiles)
                 {
-                    count += ReadLines(file.Name).Count;
+                    if (IsLive(file.Name))
+                    {
+                        count += ReadLines(file.Name)?.Count ?? 0;
+                    }
                 }
 
                 return count;
@@ -287,12 +376,17 @@ namespace HintDotSdk.Core
                 return;
             }
 
-            string name = UuidV7.New(clock.UtcNow) + Extension;
+            string name = UuidV7.New(SealTime()) + Extension;
             try
             {
                 File.Move(Path.Combine(directory, CurrentName), Path.Combine(directory, name));
             }
             catch (IOException e)
+            {
+                log.Warn("Could not close a batch of queued events: " + e.Message);
+                return;
+            }
+            catch (UnauthorizedAccessException e)
             {
                 log.Warn("Could not close a batch of queued events: " + e.Message);
                 return;
@@ -303,14 +397,83 @@ namespace HintDotSdk.Core
             currentBytes = 0;
         }
 
+        /*
+         * The time a new batch is named by: a millisecond after the newest waiting batch at the earliest. Two UUIDs of
+         * one millisecond sort at random, and a release of held events seals many batches in one, so the folder would
+         * no longer sort by age: the size cap would drop a random batch and the sending would mix the order.
+         */
+        private DateTime SealTime()
+        {
+            DateTime now = clock.UtcNow;
+            DateTime? newest = sealedFiles.Count > 0 ? UuidV7.TimeOf(sealedFiles[sealedFiles.Count - 1].Name) : null;
+            /* Names hold whole milliseconds: a later tick of the newest one's millisecond is still that millisecond. */
+            return newest.HasValue && now < newest.Value.AddMilliseconds(1) ? newest.Value.AddMilliseconds(1) : now;
+        }
+
+        /*
+         * Drops the other events of the oldest batches until `size` more bytes fit. A batch keeps its essential
+         * lines under its name plus KeptSuffix, so it sorts where it was and is not read again. Stops when only
+         * kept batches are left: the next sealed batch of other events makes room again. Stops too, leaving the
+         * batch whole, when it cannot be read, its kept lines cannot be written or it cannot be deleted: the
+         * queue goes past the cap rather than lose a session start it has not read, and the next event tries
+         * again. Only the batches to be sent count against the cap.
+         */
         private void MakeRoom(long size)
         {
-            while (sealedFiles.Count > 0 && TotalBytes() + size > maxBytes)
+            while (TotalBytes() + size > maxBytes)
             {
-                string oldest = sealedFiles[0].Name;
-                log.Warn("The event queue is full (" + maxBytes / 1024 + " KB): dropped its oldest batch " + oldest + ".");
-                DeleteLocked(oldest);
+                SealedFile oldest = sealedFiles.Find(file =>
+                    IsLive(file.Name) && !file.Name.EndsWith(KeptSuffix + Extension, StringComparison.Ordinal));
+                if (oldest == null)
+                {
+                    return;
+                }
+
+                List<string> lines = ReadLines(oldest.Name);
+                if (lines == null)
+                {
+                    return;
+                }
+
+                List<string> kept = lines.FindAll(IsEssentialLine);
+                if (kept.Count == 0)
+                {
+                    log.Warn("The event queue is full (" + maxBytes / 1024 + " KB): dropped its oldest batch " + oldest.Name + ".");
+                    RetireLocked(oldest.Name);
+                    continue;
+                }
+
+                if (!DeleteCopiesLocked(oldest.Name))
+                {
+                    return;
+                }
+
+                /* The kept lines are written before the batch goes: a crash in between leaves the batch the one copy. */
+                string keptName = Path.GetFileNameWithoutExtension(oldest.Name) + KeptSuffix + Extension;
+                if (!TryAddSealed(keptName, kept))
+                {
+                    return;
+                }
+
+                if (!DeleteLocked(oldest.Name))
+                {
+                    /* The batch stays the one copy. A kept copy left on disk is not sent while the batch is there. */
+                    DeleteLocked(keptName);
+                    return;
+                }
+
+                if (kept.Count < lines.Count)
+                {
+                    log.Warn("The event queue is full (" + maxBytes / 1024 + " KB): dropped " + (lines.Count - kept.Count) +
+                             " event(s) of its oldest batch " + oldest.Name + ", kept its session starts and ends.");
+                }
             }
+        }
+
+        private static bool IsEssentialLine(string line)
+        {
+            Dictionary<string, object> e = JsonReader.TryParseObject(line);
+            return e != null && e.TryGetValue("name", out object name) && IsEssential(name as string);
         }
 
         private long TotalBytes()
@@ -318,7 +481,10 @@ namespace HintDotSdk.Core
             long total = currentBytes + pendingBytes;
             foreach (SealedFile file in sealedFiles)
             {
-                total += file.Bytes;
+                if (IsLive(file.Name))
+                {
+                    total += file.Bytes;
+                }
             }
 
             return total;
@@ -330,6 +496,7 @@ namespace HintDotSdk.Core
             return made.HasValue && clock.UtcNow - made.Value > MaxAge;
         }
 
+        /* The batch's readable lines. Null when the file cannot be read, which is not an empty batch. */
         private List<string> ReadLines(string name)
         {
             var lines = new List<string>();
@@ -338,9 +505,19 @@ namespace HintDotSdk.Core
             {
                 raw = File.ReadAllLines(Path.Combine(directory, name), Encoding.UTF8);
             }
-            catch (IOException)
+            catch (FileNotFoundException)
             {
                 return lines;
+            }
+            catch (IOException e)
+            {
+                log.Warn("Could not read queued batch " + name + ", keeping it: " + e.Message);
+                return null;
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                log.Warn("Could not read queued batch " + name + ", keeping it: " + e.Message);
+                return null;
             }
 
             int torn = 0;
@@ -368,15 +545,42 @@ namespace HintDotSdk.Core
             return lines;
         }
 
-        private void AddSealed(string name, List<string> lines)
+        /* Writes a batch of its own. False, leaving no file of that name, when it cannot be written. */
+        private bool TryAddSealed(string name, List<string> lines)
         {
             string text = string.Join("\n", lines) + "\n";
-            File.WriteAllText(Path.Combine(directory, name), text, new UTF8Encoding(false));
+            string path = Path.Combine(directory, name);
+            try
+            {
+                File.WriteAllText(path, text, new UTF8Encoding(false));
+            }
+            catch (IOException e)
+            {
+                return AddFailed(path, e);
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                return AddFailed(path, e);
+            }
+
             InsertSealed(new SealedFile(name, Encoding.UTF8.GetByteCount(text)));
+            return true;
+        }
+
+        private bool AddFailed(string path, Exception e)
+        {
+            log.Warn("Could not write queued batch " + Path.GetFileName(path) + ", keeping the original: " + e.Message);
+            if (File.Exists(path))
+            {
+                TryDelete(path);
+            }
+
+            return false;
         }
 
         private void InsertSealed(SealedFile file)
         {
+            sealedFiles.RemoveAll(f => f.Name == file.Name);
             int at = 0;
             while (at < sealedFiles.Count && string.CompareOrdinal(sealedFiles[at].Name, file.Name) < 0)
             {
@@ -386,21 +590,208 @@ namespace HintDotSdk.Core
             sealedFiles.Insert(at, file);
         }
 
-        private void DeleteLocked(string name)
+        /* True when the batch is to be sent: the queue is not done with it and it is no copy of a batch on disk. */
+        private bool IsLive(string name)
         {
-            TryDelete(Path.Combine(directory, name));
-            sealedFiles.RemoveAll(file => file.Name == name);
+            return !done.Contains(name) && !HasOriginal(name);
         }
 
-        private void TryDelete(string path)
+        /*
+         * True for a kept copy or a split half whose original (or the original's original) is still indexed.
+         * Only a failed deletion, or a crash between writing the copy and deleting the original, leaves both.
+         */
+        private bool HasOriginal(string name)
+        {
+            for (string parent = ParentOf(name); parent != null; parent = ParentOf(parent))
+            {
+                if (IsIndexed(parent))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /* The batch a kept copy or a split half was made from, or null for a sealed batch. */
+        private static string ParentOf(string name)
+        {
+            string stem = Path.GetFileNameWithoutExtension(name);
+            if (stem.Length < 3 || stem[stem.Length - 2] != '-')
+            {
+                return null;
+            }
+
+            char suffix = stem[stem.Length - 1];
+            return suffix == 'a' || suffix == 'b' || suffix == KeptSuffix[1]
+                ? stem.Substring(0, stem.Length - 2) + Extension
+                : null;
+        }
+
+        private static bool IsCopyOf(string name, string original)
+        {
+            for (string parent = ParentOf(name); parent != null; parent = ParentOf(parent))
+            {
+                if (parent == original)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool IsIndexed(string name)
+        {
+            return sealedFiles.Exists(file => file.Name == name);
+        }
+
+        /*
+         * Deletes the copies made from a batch that were left on disk, so that new copies can take their names and
+         * none comes alive when the batch goes. False when one cannot be deleted.
+         */
+        private bool DeleteCopiesLocked(string name)
+        {
+            List<SealedFile> copies = sealedFiles.FindAll(file => IsCopyOf(file.Name, name));
+            /* The deepest copies first: a copy of a copy never outlives the copy it was made from. */
+            copies.Sort((a, b) => b.Name.Length.CompareTo(a.Name.Length));
+            foreach (SealedFile copy in copies)
+            {
+                if (!DeleteLocked(copy.Name))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /*
+         * Done with a batch: sent, dropped or cleared. Deletes it with the copies left beside it, or, when that
+         * fails, keeps it out of sending under a marker that a restart reads, and SweepLocked tries again.
+         */
+        private void RetireLocked(string name)
+        {
+            if (DeleteCopiesLocked(name) && DeleteLocked(name))
+            {
+                return;
+            }
+
+            if (done.Add(name))
+            {
+                WriteDoneMarker(name);
+            }
+        }
+
+        /* Deletes the files the queue is done with, and the copies whose original is still there. */
+        private void SweepLocked()
+        {
+            foreach (SealedFile file in sealedFiles.ToArray())
+            {
+                if (IsIndexed(file.Name) && (done.Contains(file.Name) || HasOriginal(file.Name)))
+                {
+                    if (DeleteCopiesLocked(file.Name))
+                    {
+                        DeleteLocked(file.Name);
+                    }
+                }
+            }
+        }
+
+        /* Deletes a batch and its marker. False, keeping it indexed, when the batch file cannot be deleted. */
+        private bool DeleteLocked(string name)
+        {
+            if (!TryDelete(Path.Combine(directory, name)))
+            {
+                return false;
+            }
+
+            sealedFiles.RemoveAll(file => file.Name == name);
+            if (done.Remove(name))
+            {
+                TryDelete(DoneMarkerPath(name));
+            }
+
+            return true;
+        }
+
+        private string DoneMarkerPath(string name)
+        {
+            return Path.Combine(directory, Path.GetFileNameWithoutExtension(name) + DoneExtension);
+        }
+
+        private void WriteDoneMarker(string name)
         {
             try
             {
-                File.Delete(path);
+                File.WriteAllText(DoneMarkerPath(name), "");
+            }
+            catch (IOException e)
+            {
+                log.Warn("Could not mark queued batch " + name + " done, it will be sent again after a restart: " + e.Message);
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                log.Warn("Could not mark queued batch " + name + " done, it will be sent again after a restart: " + e.Message);
+            }
+        }
+
+        /* The batch being filled could not be deleted: empty it so that its events are not sent. */
+        private void EmptyCurrent(string path)
+        {
+            try
+            {
+                File.WriteAllText(path, "");
+            }
+            catch (IOException e)
+            {
+                CurrentNotEmptied(path, e);
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                CurrentNotEmptied(path, e);
+            }
+        }
+
+        private void CurrentNotEmptied(string path, Exception e)
+        {
+            log.Warn("Could not empty " + CurrentName + ", its events stay queued: " + e.Message);
+            try
+            {
+                LoadCurrent(path, new FileInfo(path).Length);
+            }
+            catch (IOException)
+            {
+                /* Unreadable too: the next event starts a fresh line, and the read skips what it cannot parse. */
+                currentEndsCleanly = false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                currentEndsCleanly = false;
+            }
+        }
+
+        /* False when the file is still there. A file already gone counts as deleted. */
+        private bool TryDelete(string path)
+        {
+            try
+            {
+                deleteFile(path);
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return true;
             }
             catch (IOException e)
             {
                 log.Warn("Could not delete " + path + ": " + e.Message);
+                return false;
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                log.Warn("Could not delete " + path + ": " + e.Message);
+                return false;
             }
         }
 
@@ -433,6 +824,20 @@ namespace HintDotSdk.Core
             }
 
             sealedFiles.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+            foreach (string marker in Directory.GetFiles(directory, "*" + DoneExtension))
+            {
+                string name = Path.GetFileNameWithoutExtension(marker) + Extension;
+                if (IsIndexed(name))
+                {
+                    done.Add(name);
+                }
+                else
+                {
+                    TryDelete(marker);
+                }
+            }
+
+            SweepLocked();
         }
 
         private void LoadCurrent(string path, long bytes)
@@ -464,6 +869,19 @@ namespace HintDotSdk.Core
                 Bytes = bytes;
             }
         }
+    }
+
+    /// <summary>What <see cref="EventQueue.Split"/> did with a batch.</summary>
+    public enum SplitOutcome
+    {
+        /// <summary>The batch was replaced with its two halves.</summary>
+        Split,
+
+        /// <summary>The batch holds one event and cannot be split. It was left as it is.</summary>
+        SingleEvent,
+
+        /// <summary>A half could not be written. The batch was left as it is, with no half beside it.</summary>
+        Failed,
     }
 
     /// <summary>A sealed batch read for sending.</summary>

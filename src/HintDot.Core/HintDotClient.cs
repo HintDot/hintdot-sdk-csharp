@@ -21,10 +21,11 @@ namespace HintDotSdk.Core
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
     /// </para>
     /// <para>
-    /// Both modes collect from <see cref="Start"/> without an identifier.
-    /// In full mode <see cref="SetConsent"/> with <c>true</c> adds an install id from then on, and
-    /// <c>false</c> drops it with every event queued under it. Collecting goes on anonymously.
-    /// <see cref="SetOptOut"/> with <c>true</c> stops all collection, the anonymous kind included.
+    /// Full mode waits for the player's answer: until <see cref="SetConsent"/> the events are held in memory only,
+    /// nothing is written to disk or sent. <c>true</c> sends what was held under a new install id and collects from
+    /// then on. <c>false</c> drops what was held, or the id and its queue after an earlier <c>true</c>, and stops
+    /// collecting. Anonymous mode collects from <see cref="Start"/> without an identifier, whatever the answer.
+    /// <see cref="SetOptOut"/> with <c>true</c> stops all collection in either mode.
     /// </para>
     /// <para>Never throws for bad input or I/O: problems go to <see cref="HintDotHost.Log"/>. Thread-safe.</para>
     /// </remarks>
@@ -61,6 +62,14 @@ namespace HintDotSdk.Core
         /// </summary>
         public const string CrashEvent = "crash";
 
+        /// <summary>
+        /// The most events full mode holds in memory while it waits for the player's answer. Later ones are dropped
+        /// with one warning, except <c>session_start</c>, <c>session_end</c> and <c>crash</c>: without them a "yes"
+        /// would send sessions with no start or end and number them wrong. At one <c>heartbeat</c> a
+        /// <see cref="HeartbeatInterval"/> that is hours of play.
+        /// </summary>
+        public const int MaxHeld = 1000;
+
         private readonly HintDotConfig config;
         private readonly HintDotHost host;
         private readonly ILog log;
@@ -70,8 +79,10 @@ namespace HintDotSdk.Core
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
         private readonly object gate = new object();
+        private readonly List<HintDotEvent> held = new List<HintDotEvent>();
 
         private QueueWriter writer;
+        private bool heldFullWarned;
         private HangWatch hangs;
         private bool stallRecorded;
         private SdkState state = new SdkState();
@@ -166,7 +177,7 @@ namespace HintDotSdk.Core
 
                 started = true;
                 state = store.Load();
-                if (state.OptedOut)
+                if (!Collecting)
                 {
                     queue.Clear();
                     return;
@@ -264,63 +275,101 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
-        /// Records the player's answer. It is stored, so later launches keep it. In full mode <c>true</c>
-        /// gives the install a new id and <c>first_launch</c>, and the open session goes on under it.
-        /// <c>false</c> after a <c>true</c> deletes the id, every queued event and the open session, and
-        /// starts a new anonymous one. In anonymous mode the answer changes nothing sent. Repeating the
-        /// current answer does nothing, and so does any answer while the player has opted out
-        /// (<see cref="SetOptOut"/>).
+        /// Records the player's answer. It is stored, so later launches keep it. In full mode <c>true</c> gives the
+        /// install a new id: the events held since launch are queued under it, the open session goes on, and
+        /// <c>first_launch</c> follows. After an earlier <c>false</c> it starts a new session as a new install.
+        /// <c>false</c> drops the held events, or the id with every queued event and the open session after an
+        /// earlier <c>true</c>, sends nothing (no <c>session_end</c>) and stops collecting, on later launches too.
+        /// In anonymous mode the answer is stored and changes nothing sent. Repeating the current answer does
+        /// nothing, and so does any answer while the player has opted out (<see cref="SetOptOut"/>).
         /// </summary>
         public void SetConsent(bool granted)
         {
             lock (gate)
             {
                 HintDotConsent answer = granted ? HintDotConsent.Granted : HintDotConsent.Denied;
-                if (!Open() || !Collecting || state.Consent == answer)
+                if (!Open() || state.OptedOut || state.Consent == answer)
                 {
                     return;
                 }
 
                 DateTime now = host.Clock.UtcNow;
-                bool identified = state.InstallId != null;
-                state.Consent = answer;
-                if (granted && config.Mode == HintDotMode.Full)
+                if (config.Mode == HintDotMode.Anonymous)
                 {
-                    /* The session goes on: ending it here would read as the player quitting at the dialog. */
-                    state.InstallId = Guid.NewGuid().ToString("D");
-                    state.AnonId = null;
-                    state.AnonWeek = null;
-                    state.SessionCount = tracker.Current != null ? 1 : 0;
-                    TrackLocked("first_launch", new Dictionary<string, object>(), now);
-                    state.FirstLaunchSent = true;
-                    store.Save(state);
-                    dispatcher.Flush();
-                    return;
-                }
-
-                if (!identified)
-                {
+                    state.Consent = answer;
                     store.Save(state);
                     return;
                 }
 
-                /* Withdrawn: what was queued under the id goes with it. */
-                tracker.End();
-                queue.Clear();
-                dispatcher.Reset();
-                state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
-                StartSession(now);
+                if (!granted)
+                {
+                    /* Refused or withdrawn: nothing held or queued leaves the device, and nothing more is collected. */
+                    tracker.End();
+                    held.Clear();
+                    queue.Clear();
+                    dispatcher.Reset();
+                    state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
+                    store.Save(state);
+                    return;
+                }
+
+                bool waited = state.Consent == HintDotConsent.Unknown;
+                state.Consent = HintDotConsent.Granted;
+                state.InstallId = Guid.NewGuid().ToString("D");
+                state.AnonId = null;
+                state.AnonWeek = null;
+                state.FirstLaunchSent = false;
+                state.SessionCount = 0;
+                if (!waited)
+                {
+                    /* Collecting stopped at the "no": this is a new install from now on. */
+                    StartHelpers();
+                    Begin(now);
+                    return;
+                }
+
+                /* The session goes on: ending it here would read as the player quitting at the dialog. */
+                Release();
+                TrackLocked("first_launch", new Dictionary<string, object>(), now);
+                state.FirstLaunchSent = true;
+                SaveSession(now);
                 dispatcher.Flush();
             }
         }
 
+        /*
+         * Queues the events held while waiting for the answer, under the install id just made. Each session among
+         * them counts as one of the install's sessions.
+         */
+        private void Release()
+        {
+            string lastSession = null;
+            foreach (HintDotEvent e in held)
+            {
+                if (e.SessionId != lastSession)
+                {
+                    state.SessionCount++;
+                    lastSession = e.SessionId;
+                }
+
+                e.InstallId = state.InstallId;
+                e.AnonId = null;
+                e.SessionNum = state.SessionCount;
+                queue.Append(e.ToJson(), EventQueue.IsEssential(e.Name));
+            }
+
+            held.Clear();
+            writer?.Signal();
+        }
+
         /// <summary>
         /// The player's "do not count me", for a game's settings or privacy screen rather than the consent
-        /// dialog: the objection the consent-free anonymous collection must allow.
-        /// <c>true</c> deletes the queue, the install id, the consent answer and the open session without
-        /// sending a <c>session_end</c>, and stops all collection, on later launches too. <c>false</c>
-        /// starts again anonymously with a new session, as on a first launch with no answer. Repeating the
-        /// current choice does nothing.
+        /// dialog: the objection anonymous mode must allow. In full mode a <c>false</c> answer to
+        /// <see cref="SetConsent"/> already stops collecting.
+        /// <c>true</c> deletes the held events, the queue, the install id, the consent answer and the open session
+        /// without sending a <c>session_end</c>, and stops all collection, on later launches too. <c>false</c>
+        /// starts again with a new session, as on a first launch with no answer. Repeating the current choice does
+        /// nothing.
         /// </summary>
         public void SetOptOut(bool optedOut)
         {
@@ -334,6 +383,7 @@ namespace HintDotSdk.Core
                 if (optedOut)
                 {
                     tracker.End();
+                    held.Clear();
                     queue.Clear();
                     dispatcher.Reset();
                     state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
@@ -342,6 +392,8 @@ namespace HintDotSdk.Core
                 }
 
                 state.OptedOut = false;
+                /* Saved here: in full mode Begin writes nothing until the player answers. */
+                store.Save(state);
                 StartHelpers();
                 Begin(host.Clock.UtcNow);
             }
@@ -458,7 +510,20 @@ namespace HintDotSdk.Core
             Quit();
         }
 
-        private bool Collecting => !state.OptedOut;
+        /* Full mode collects nothing after a "no". */
+        private bool Collecting =>
+            !state.OptedOut && !(config.Mode == HintDotMode.Full && state.Consent == HintDotConsent.Denied);
+
+        /* Full mode before the answer: events stay in memory, nothing reaches the disk or the network. */
+        private bool Waiting => config.Mode == HintDotMode.Full && state.Consent == HintDotConsent.Unknown;
+
+        private void Save()
+        {
+            if (!Waiting)
+            {
+                store.Save(state);
+            }
+        }
 
         private bool Open()
         {
@@ -528,7 +593,7 @@ namespace HintDotSdk.Core
                     props["stalled_at"] = HintDotEvent.Iso(left.StalledSince.Value);
                 }
 
-                Emit("session_end", props, left.LastActivity, left.Id, left.NextSeq, true);
+                Emit("session_end", props, left.LastActivity, left.Id, left.NextSeq);
                 if (crash != null)
                 {
                     EmitCrash(crash, left);
@@ -552,7 +617,7 @@ namespace HintDotSdk.Core
             state.Version = config.AppVersion;
             /* An unknown build (the Editor) keeps the last known one, so Editor runs between two runs of one build are no update. */
             if (!string.IsNullOrEmpty(config.Build)) state.Build = config.Build;
-            store.Save(state);
+            Save();
             dispatcher.Flush();
         }
 
@@ -581,7 +646,7 @@ namespace HintDotSdk.Core
             CrashLog.Read(crash.Folder == null ? null : Path.Combine(crash.Folder, "Player.log"), out string stack,
                 out string log);
             DateTime at = crash.At > left.LastActivity ? crash.At : left.LastActivity;
-            Emit(CrashEvent, props, at, left.Id, left.NextSeq + 1, true, stack, log);
+            Emit(CrashEvent, props, at, left.Id, left.NextSeq + 1, stack, log);
         }
 
         private static string Hex(ulong value, int digits)
@@ -629,7 +694,7 @@ namespace HintDotSdk.Core
 
                 open.StalledSince = since;
                 state.Session = open;
-                store.Save(state);
+                Save();
                 stallRecorded = true;
                 return true;
             }
@@ -653,7 +718,7 @@ namespace HintDotSdk.Core
         private void Heartbeat(bool focused, DateTime now)
         {
             Emit(HeartbeatEvent, new Dictionary<string, object> { ["focused"] = focused }, now, tracker.Current.Id,
-                tracker.NextSeq(), false);
+                tracker.NextSeq());
             dispatcher.Flush();
         }
 
@@ -662,7 +727,7 @@ namespace HintDotSdk.Core
         {
             EnsureSession(now);
             SessionSnapshot session = tracker.Current;
-            Emit(name, props, now, session.Id, tracker.NextSeq(), false, stack, null, frames);
+            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames);
         }
 
         private void EnsureSession(DateTime now)
@@ -711,7 +776,7 @@ namespace HintDotSdk.Core
                 props = new Dictionary<string, object>();
             }
 
-            Emit("session_start", props, now, tracker.Current.Id, tracker.NextSeq(), true);
+            Emit("session_start", props, now, tracker.Current.Id, tracker.NextSeq());
             SaveSession(now);
         }
 
@@ -723,20 +788,20 @@ namespace HintDotSdk.Core
                 return;
             }
 
-            Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq, true);
+            Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);
             state.Session = null;
-            store.Save(state);
+            Save();
         }
 
         private void SaveSession(DateTime now)
         {
             state.Session = tracker.Current;
-            store.Save(state);
+            Save();
             lastSave = now;
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
-            bool essential, string stack = null, string log = null, IList<StackFrame> frames = null)
+            string stack = null, string log = null, IList<StackFrame> frames = null)
         {
             var e = new HintDotEvent
             {
@@ -757,9 +822,31 @@ namespace HintDotSdk.Core
                 SessionNum = state.InstallId != null ? state.SessionCount : 0,
                 Props = props,
             };
-            queue.Append(e.ToJson(), essential);
-            writer?.Signal();
             lastEmit = host.Clock.UtcNow;
+            if (Waiting)
+            {
+                Hold(e);
+                return;
+            }
+
+            queue.Append(e.ToJson(), EventQueue.IsEssential(name));
+            writer?.Signal();
+        }
+
+        private void Hold(HintDotEvent e)
+        {
+            if (!EventQueue.IsEssential(e.Name) && held.Count >= MaxHeld)
+            {
+                if (!heldFullWarned)
+                {
+                    log.Warn("No consent answer yet and " + MaxHeld + " events held: later ones are dropped until the player answers.");
+                    heldFullWarned = true;
+                }
+
+                return;
+            }
+
+            held.Add(e);
         }
 
         /*
@@ -769,7 +856,7 @@ namespace HintDotSdk.Core
          */
         private string AnonIdFor(DateTime at)
         {
-            if (state.InstallId != null)
+            if (state.InstallId != null || Waiting)
             {
                 return null;
             }

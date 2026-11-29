@@ -11,7 +11,7 @@
     <Nullable>disable</Nullable>
     <AssemblyName>HintDot.Core</AssemblyName>
     <RootNamespace>HintDotSdk.Core</RootNamespace>
-    <Version>0.4.0</Version>
+    <Version>0.1.0</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- A portable PDB next to the DLL: Unity's debugger and stack traces read it. -->
@@ -30,5 +30,10 @@
     <RepositoryUrl>https://github.com/HintDot/hintdot-sdk-csharp</RepositoryUrl>
     <PackageProjectUrl>https://hintdot.com</PackageProjectUrl>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The tests reach the queue's file deletion to fail it on purpose. -->
+    <InternalsVisibleTo Include="HintDot.Core.Tests" />
+  </ItemGroup>
 
 </Project>

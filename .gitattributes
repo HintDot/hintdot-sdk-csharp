@@ -1,0 +1,3 @@
+# LF everywhere, on every machine: the PDB stores a checksum of each source file as built, and a
+# source fetched through Source Link matches it only if the build saw the same bytes as GitHub.
+* text=auto eol=lf

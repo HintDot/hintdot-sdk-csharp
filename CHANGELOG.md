@@ -1,8 +1,20 @@
 # Changelog
 
-## 0.4.0
+## 0.1.0
 
-First public release: the disk queue with batches and backoff, sessions with recovery of a lost end,
-`heartbeat`, consent modes with an anonymous id renewed each UTC week and an opt-out, error reports
-with parsed stack frames, native crash and freeze reports for Windows games, and warnings for events
-the device or the server refused.
+First public release.
+
+- **Disk queue** with batches and backoff. A full queue (10 MB) drops ordinary events first and keeps
+  `session_start`, `session_end` and `crash`. A batch that cannot be read stays whole, and a file that
+  cannot be deleted (held open by another process, as on Windows) is never sent twice.
+- **Sessions** with recovery of a lost end, and `heartbeat`.
+- **Consent modes.** Full mode sends nothing until the player answers: before the answer the events
+  are held in memory only. `SetConsent(true)` sends them under the new install id in the same session,
+  so a player who agrees is one player, not two. `SetConsent(false)` drops them and stops collecting,
+  on later launches too. At most 1000 events are held, plus every session start and end. Anonymous
+  mode uses an id renewed each UTC week and is the developer's choice for the whole game, not a
+  fallback after a refusal. An opt-out stops collecting.
+- **Errors** with stack frames parsed on the device, and native crash and freeze reports for Windows
+  games.
+- **Warnings** for events the device or the server refused, so a typo shows in the console.
+- Analytics never breaks the game: public calls do not throw for bad input, I/O or network.

@@ -5,13 +5,13 @@ namespace HintDotSdk.Core
     /// <summary>The player's answer to the developer's consent dialog.</summary>
     public enum HintDotConsent
     {
-        /// <summary>Not asked yet, or not answered.</summary>
+        /// <summary>Not asked yet, or not answered: full mode holds the events in memory until the answer.</summary>
         Unknown,
 
         /// <summary>The player agreed.</summary>
         Granted,
 
-        /// <summary>The player refused or withdrew: collecting goes on without an identifier.</summary>
+        /// <summary>The player refused or withdrew: full mode collects nothing, anonymous mode goes on as before.</summary>
         Denied,
     }
 
@@ -43,7 +43,7 @@ namespace HintDotSdk.Core
     /// <summary>What the SDK keeps between launches in <c>state.json</c>.</summary>
     public sealed class SdkState
     {
-        /// <summary>The player's consent answer. Stored even when it is "no", so the next launch stays anonymous.</summary>
+        /// <summary>The player's consent answer. Stored even when it is "no", so the next launch keeps it.</summary>
         public HintDotConsent Consent;
 
         /// <summary>The install id, full mode after consent only. Otherwise <c>null</c>.</summary>

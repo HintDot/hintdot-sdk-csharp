@@ -244,6 +244,43 @@ namespace HintDotSdk.Core.Tests
             Assert.That(queue.Oldest(), Is.Null);
         }
 
+        /* Scenario N12: a batch too large whose halves cannot be written stays, waits a backoff, and is split later. */
+        [Test]
+        public void ATooLargeBatchThatCannotBeSplitWaitsAndIsSplitLater()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                Queue(i);
+            }
+
+            queue.Seal();
+            string queueDir = Path.Combine(temp.Path, "queue");
+            string blocked = Path.Combine(queueDir, Path.GetFileNameWithoutExtension(queue.Oldest().Name) + "-b.ndjson");
+            Directory.CreateDirectory(blocked);
+            transport.Results.Enqueue(new HttpResult(413));
+            transport.Results.Enqueue(new HttpResult(413));
+
+            Assert.DoesNotThrow(() => dispatcher.Tick());
+            Assert.That(queue.Oldest().Lines, Has.Count.EqualTo(4), "the batch is kept whole");
+            Assert.That(QueueFiles.Sealed(queueDir), Has.Length.EqualTo(1), "and no half beside it");
+
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "a pause before the next attempt, a flush included");
+
+            Directory.Delete(blocked);
+            clock.Advance(SendPolicy.MaxBackoff);
+            dispatcher.Tick();
+            dispatcher.Tick();
+            dispatcher.Tick();
+
+            Assert.That(transport.Requests, Has.Count.EqualTo(4));
+            Assert.That(transport.Events(1), Has.Count.EqualTo(4), "sent whole again, split at its 413");
+            Assert.That(transport.Events(2).Select(e => e["event_id"]), Is.EqualTo(new[] { "id-0", "id-1" }));
+            Assert.That(transport.Events(3).Select(e => e["event_id"]), Is.EqualTo(new[] { "id-2", "id-3" }));
+            Assert.That(queue.Oldest(), Is.Null);
+        }
+
         [Test]
         public void ATooLargeSingleEventIsDropped()
         {

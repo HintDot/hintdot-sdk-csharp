@@ -7,14 +7,15 @@ namespace HintDotSdk.Core
     public enum HintDotMode
     {
         /// <summary>
-        /// Anonymous from the start, as <see cref="Anonymous"/>. An install id once the player agrees
-        /// (retention and returning players), dropped again when they withdraw.
+        /// Waits for the player's answer: nothing is stored or sent before it. An install id once the player
+        /// agrees (retention and returning players). Nothing at all after a refusal or a withdrawal.
         /// </summary>
         Full,
 
         /// <summary>
         /// Never an identifier on the device, whatever the player answers: the server counts players
-        /// by a salted hash. No retention.
+        /// by a salted hash. No retention. Every player from the start: the developer's choice for the whole
+        /// game, which needs a consent-free legal basis, never a fallback after a player's refusal.
         /// </summary>
         Anonymous,
     }

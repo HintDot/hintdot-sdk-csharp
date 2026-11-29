@@ -79,30 +79,32 @@ namespace HintDotSdk.Core.Tests
 
         /* Scenario C1. */
         [Test]
-        public void FullModeIsAnonymousUntilTheYesAndTheSessionGoesOn()
+        public void FullModeHoldsEventsInMemoryUntilTheYesAndTheSessionGoesOn()
         {
             HintDotClient client = Client(HintDotMode.Full);
             client.Start();
             client.Track("level_start");
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Tick();
 
             Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Unknown));
-            List<Dictionary<string, object>> before = Queued(client);
-            Assert.That(Names(before), Is.EqualTo(new[] { "session_start", "level_start" }), "no first_launch yet");
-            Assert.That(before.Any(e => e.ContainsKey("install_id") || e.ContainsKey("session_num")), Is.False);
+            Assert.That(Queued(client), Is.Empty, "nothing queued before the answer");
+            Assert.That(transport.Requests, Is.Empty, "nothing sent");
+            Assert.That(File.Exists(Path.Combine(client.Directory, "state.json")), Is.False, "nothing on disk");
 
             client.SetConsent(true);
             client.Track("level_complete");
 
             List<Dictionary<string, object>> events = Queued(client);
             Assert.That(Names(events),
-                Is.EqualTo(new[] { "session_start", "level_start", "first_launch", "level_complete" }));
-            string installId = (string)events[2]["install_id"];
+                Is.EqualTo(new[] { "session_start", "level_start", "heartbeat", "first_launch", "level_complete" }));
+            string installId = (string)events[0]["install_id"];
             Assert.That(Guid.TryParse(installId, out _), Is.True);
-            Assert.That(events.Skip(2).Select(e => e["install_id"]), Is.All.EqualTo(installId));
-            Assert.That(events.Take(2).Any(e => e.ContainsKey("install_id")), Is.False, "nothing sent is relabelled");
-            Assert.That(events.Select(e => e["seq"]), Is.EqualTo(new object[] { 0L, 1L, 2L, 3L }));
+            Assert.That(events.Select(e => e["install_id"]), Is.All.EqualTo(installId), "the held events too");
+            Assert.That(events.Any(e => e.ContainsKey("anon_id")), Is.False);
+            Assert.That(events.Select(e => e["seq"]), Is.EqualTo(new object[] { 0L, 1L, 2L, 3L, 4L }));
             Assert.That(events.Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1), "one session");
-            Assert.That(events.Skip(2).Select(e => e["session_num"]), Is.All.EqualTo(1L), "on every event, not a property");
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L), "on every event, not a property");
             Assert.That(events.Select(e => e["engine"]), Is.All.EqualTo("unity"));
             Assert.That(events.Select(e => e["engine_version"]), Is.All.EqualTo("6000.6.8f1"));
             Assert.That(Props(events[0]).ContainsKey("session_num"), Is.False);
@@ -173,60 +175,166 @@ namespace HintDotSdk.Core.Tests
 
         /* Scenario C8. */
         [Test]
-        public void AYesAWithdrawalAndAnOptOutDeleteTheAnonymousId()
+        public void AnOptOutDeletesTheAnonymousId()
         {
-            HintDotClient client = Client(HintDotMode.Full);
+            HintDotClient client = Client(HintDotMode.Anonymous);
             client.Start();
             string before = (string)Queued(client).Last()["anon_id"];
-            Assert.That(before, Is.Not.Null.And.Not.Empty, "full mode before the answer is anonymous");
-
-            client.SetConsent(true);
-            client.Track("level_start");
-            Dictionary<string, object> identified = Queued(client).Last();
-            Assert.That(identified.ContainsKey("anon_id"), Is.False, "the install id replaces it");
-            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain(before));
-
-            client.SetConsent(false);
-            client.Track("level_complete");
-            string withdrawn = (string)Queued(client).Last()["anon_id"];
-            Assert.That(withdrawn, Is.Not.Null.And.Not.EqualTo(before), "a new one, never the old one back");
+            Assert.That(before, Is.Not.Null.And.Not.Empty);
 
             client.SetOptOut(true);
-            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain(withdrawn));
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain(before));
             client.SetOptOut(false);
             client.Track("a");
-            Assert.That(Queued(client).Last()["anon_id"], Is.Not.EqualTo(withdrawn));
+            Assert.That(Queued(client).Last()["anon_id"], Is.Not.EqualTo(before), "a new one, never the old one back");
         }
 
         /* Scenario C3. */
         [Test]
-        public void AWithdrawalDeletesTheIdAndItsEventsAndCollectingGoesOnAnonymously()
+        public void AWithdrawalDeletesTheIdAndItsEventsAndStopsCollecting()
         {
             HintDotClient client = Client(HintDotMode.Full);
             client.Start();
             client.SetConsent(true);
             client.Track("level_start");
-            string identified = (string)Queued(client)[0]["session_id"];
             client.Queue.Seal();
 
             client.SetConsent(false);
             client.Track("level_complete");
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Tick();
+            client.Quit();
 
-            List<Dictionary<string, object>> events = Queued(client);
-            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "level_complete" }),
-                "the queue went with the id, a new session began");
-            Assert.That(events[0]["session_id"], Is.Not.EqualTo(identified));
-            Assert.That(events.Any(e => e.ContainsKey("install_id") || e.ContainsKey("session_num")), Is.False);
+            Assert.That(client.Queue.Count(), Is.Zero, "the queue went with the id, no session_end, nothing new");
+            Assert.That(transport.Requests, Is.Empty);
             Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Contain("\"denied\"")
                 .And.Not.Contain("install_id\":\""));
-            client.Quit();
 
             HintDotClient next = Client(HintDotMode.Full);
             next.Start();
             next.Track("level_start");
+            next.Tick();
             Assert.That(next.Consent, Is.EqualTo(HintDotConsent.Denied));
-            Assert.That(Queued(next).Any(e => e.ContainsKey("install_id")), Is.False, "the next launch stays anonymous");
-            Assert.That(Names(Queued(next)), Does.Contain("level_start"));
+            Assert.That(next.Queue.Count(), Is.Zero, "the next launch collects nothing either");
+            Assert.That(transport.Requests, Is.Empty);
+        }
+
+        /* Scenario C3: a "no" before any answer drops what was held. */
+        [Test]
+        public void ANoBeforeAnyYesDropsTheHeldEventsAndSendsNothing()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.Track("a");
+            client.SetConsent(false);
+            client.Track("b");
+            clock.Advance(TimeSpan.FromMinutes(2));
+            client.Tick();
+            client.Quit();
+
+            Assert.That(client.Queue.Count(), Is.Zero);
+            Assert.That(transport.Requests, Is.Empty);
+            Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Denied));
+        }
+
+        /* Scenario C9: quitting before the answer leaves nothing behind. */
+        [Test]
+        public void QuittingBeforeTheAnswerLeavesNothingAndTheNextLaunchWaitsAgain()
+        {
+            HintDotClient first = Client(HintDotMode.Full);
+            first.Start();
+            first.Track("a");
+            first.Quit();
+            Assert.That(first.Queue.Count(), Is.Zero);
+            Assert.That(File.Exists(Path.Combine(first.Directory, "state.json")), Is.False);
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            next.SetConsent(true);
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }),
+                "no recovered session from the first run");
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
+        }
+
+        /* Scenario C10. */
+        [Test]
+        public void HeldEventsAreCappedWithOneWarning()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            for (int i = 0; i < HintDotClient.MaxHeld + 10; i++)
+            {
+                client.Track("e");
+            }
+
+            client.SetConsent(true);
+            Assert.That(Queued(client).Count, Is.EqualTo(HintDotClient.MaxHeld + 1), "the held ones, then first_launch");
+            Assert.That(log.Warnings.Count(w => w.Contains("held")), Is.EqualTo(1));
+        }
+
+        /* Scenario C10: a full hold keeps the session starts and ends, so a yes numbers every session. */
+        [Test]
+        public void AFullHoldStillKeepsEverySessionStartAndEnd()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            for (int i = 0; i < HintDotClient.MaxHeld + 10; i++)
+            {
+                client.Track("e");
+            }
+
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            client.SetConsent(true);
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(events.Count, Is.EqualTo(HintDotClient.MaxHeld + 3), "the held ones, the new start and end, first_launch");
+            List<Dictionary<string, object>> Session(object id) =>
+                events.Where(e => Equals(e["session_id"], id)).ToList();
+            object secondId = events.First(e => (string)e["name"] == "first_launch")["session_id"];
+            List<object> ids = events.Select(e => e["session_id"]).Distinct().ToList();
+            Assert.That(ids.Count, Is.EqualTo(2));
+            List<Dictionary<string, object>> first = Session(ids.First(id => !Equals(id, secondId)));
+            List<Dictionary<string, object>> second = Session(secondId);
+            Assert.That(Names(first).First(), Is.EqualTo("session_start"));
+            Assert.That(Names(first).Last(), Is.EqualTo("session_end"));
+            Assert.That(Props(first.Last())["reason"], Is.EqualTo("timeout"));
+            Assert.That(first.Select(e => e["session_num"]), Is.All.EqualTo(1L));
+            Assert.That(Names(second), Is.EqualTo(new[] { "session_start", "first_launch" }));
+            Assert.That(second.Select(e => e["session_num"]), Is.All.EqualTo(2L));
+            Assert.That(second.Select(e => e["seq"]), Is.EqualTo(new[] { 0L, 1L }));
+        }
+
+        /* Scenarios C10 and Q5: held events past the queue's size cap still leave every session start and end. */
+        [Test]
+        public void HeldEventsPastTheQueueCapKeepEverySessionStartAndEnd()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            /* The largest props the rules allow, two bytes a character: 1000 of them are over the 10 MB cap. */
+            var props = new Dictionary<string, object>();
+            for (int i = 0; i < EventRules.MaxProps; i++)
+            {
+                props["p" + i] = new string('я', EventRules.MaxValueLength);
+            }
+
+            for (int i = 0; i < HintDotClient.MaxHeld; i++)
+            {
+                client.Track("e", props);
+            }
+
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            client.SetConsent(true);
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(events.Count, Is.LessThan(HintDotClient.MaxHeld), "the cap made room");
+            Assert.That(Names(events).Count(n => n == "session_start"), Is.EqualTo(2));
+            Assert.That(Names(events).Count(n => n == "session_end"), Is.EqualTo(1));
+            Assert.That(Names(events), Has.One.EqualTo("first_launch"));
         }
 
         /* Scenario C6. */
@@ -264,37 +372,37 @@ namespace HintDotSdk.Core.Tests
 
         /* Scenario C6: opting back in. */
         [Test]
-        public void OptingBackInStartsAnonymouslyWithANewSession()
+        public void OptingBackInStartsANewSessionAsAFirstLaunch()
         {
-            HintDotClient client = Client(HintDotMode.Full);
-            client.Start();
-            client.SetConsent(true);
-            client.SetOptOut(true);
-            client.SetOptOut(false);
-            client.Track("a");
-
-            List<Dictionary<string, object>> events = Queued(client);
+            HintDotClient anonymous = Client(HintDotMode.Anonymous);
+            anonymous.Start();
+            anonymous.SetOptOut(true);
+            anonymous.SetOptOut(false);
+            anonymous.Track("a");
+            List<Dictionary<string, object>> events = Queued(anonymous);
             Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "a" }));
             Assert.That(events.Any(e => e.ContainsKey("install_id")), Is.False);
-            Assert.That(client.Consent, Is.EqualTo(HintDotConsent.Unknown), "the dialog may be shown again");
-            Assert.That(client.OptedOut, Is.False);
+            Assert.That(anonymous.OptedOut, Is.False);
+            anonymous.Quit();
+
+            temp.Dispose();
+            temp = new TempDir();
+            HintDotClient full = Client(HintDotMode.Full);
+            full.Start();
+            full.SetConsent(true);
+            full.SetOptOut(true);
+            full.SetOptOut(false);
+            full.Track("a");
+            Assert.That(full.Consent, Is.EqualTo(HintDotConsent.Unknown), "the dialog may be shown again");
+            Assert.That(full.Queue.Count(), Is.Zero, "full mode waits for the answer again");
+            full.Quit();
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            Assert.That(next.OptedOut, Is.False, "opting back in is kept by the next launch");
         }
 
-        /* Scenario C3: a "no" before any "yes" has nothing to delete. */
-        [Test]
-        public void ANoBeforeAnyYesKeepsTheSession()
-        {
-            HintDotClient client = Client(HintDotMode.Full);
-            client.Start();
-            client.Track("a");
-            client.SetConsent(false);
-            client.Track("b");
-
-            List<Dictionary<string, object>> events = Queued(client);
-            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "a", "b" }));
-            Assert.That(events.Select(e => e["session_id"]).Distinct().Count(), Is.EqualTo(1));
-        }
-
+        /* Scenario C4. */
         [Test]
         public void ConsentChangedBackGivesANewInstall()
         {
@@ -309,6 +417,7 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }));
             Assert.That(events[1]["install_id"], Is.Not.EqualTo(first));
             Assert.That(events[1]["install_id"], Is.Not.Null);
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
         }
 
         [Test]
@@ -819,7 +928,7 @@ namespace HintDotSdk.Core.Tests
         }
 
         [Test]
-        public void SendsNoHeartbeatOfflineButBeforeConsent()
+        public void SendsNoHeartbeatOfflineAndHoldsOneBeforeConsent()
         {
             bool online = false;
             HintDotClient offline = Client(HintDotMode.Anonymous, isOnline: () => online);
@@ -838,8 +947,9 @@ namespace HintDotSdk.Core.Tests
             waiting.Start();
             clock.Advance(TimeSpan.FromMinutes(2));
             waiting.Tick();
-            Assert.That(Names(Queued(waiting)), Is.EqualTo(new[] { "session_start", "heartbeat" }),
-                "the anonymous session before the answer is played too");
+            waiting.SetConsent(true);
+            Assert.That(Names(Queued(waiting)), Is.EqualTo(new[] { "session_start", "heartbeat", "first_launch" }),
+                "the session before the answer is played too: its heartbeat is held");
         }
 
         [Test]

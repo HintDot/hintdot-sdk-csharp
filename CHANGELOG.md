@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Level events go at once:** `level_start`, `level_complete` and `level_fail` are sent with the next
+  `Tick`, not at the 30-second interval, so a player who quits right after a level still sends it. The
+  names are `HintDotClient.LevelStartEvent`, `LevelCompleteEvent` and `LevelFailEvent`.
+
 ## 0.1.0-rc.2
 
 Changes since rc.1:

@@ -856,14 +856,14 @@ namespace HintDotSdk.Core.Tests
             Assert.That(transport.Requests, Has.Count.EqualTo(1), "leftovers and the new session go at once");
             transport.Answer(new HttpResult(202));
 
-            client.Track("level_start");
+            client.Track("shop_open");
             client.Tick();
             Assert.That(transport.Requests, Has.Count.EqualTo(1), "the interval has not passed");
 
             client.OnFocus(false);
             Assert.That(transport.Requests, Has.Count.EqualTo(2), "focus loss sends without a tick");
             Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
-            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "level_start", "heartbeat" }));
+            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "shop_open", "heartbeat" }));
         }
 
         [Test]
@@ -1020,6 +1020,27 @@ namespace HintDotSdk.Core.Tests
             Dictionary<string, object> end = Props(events[1]);
             Assert.That(end["reason"], Is.EqualTo("quit"));
             Assert.That(end["duration_ms"], Is.EqualTo(3000L));
+        }
+
+        /* Scenario N13. */
+        [TestCase("level_start")]
+        [TestCase("level_complete")]
+        [TestCase("level_fail")]
+        public void ALevelEventIsSentWithTheNextTick(string level)
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Tick();
+            transport.Answer(new HttpResult(202));
+
+            client.Track("shop_open");
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "an ordinary event waits for the interval");
+
+            client.Track(level, new Dictionary<string, object> { ["level"] = "1" });
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(2));
+            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "shop_open", level }));
         }
 
         /* Scenario C5. */

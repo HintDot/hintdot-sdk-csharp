@@ -118,6 +118,7 @@ namespace HintDotSdk.Core
                     Sdk = config.Sdk,
                     Debug = config.Debug,
                     Interval = config.Debug ? DebugSendInterval : SendInterval,
+                    Verbose = config.VerboseLog,
                 });
         }
 
@@ -153,6 +154,21 @@ namespace HintDotSdk.Core
 
         /// <summary>The queue, for the Unity layer's diagnostics and for tests.</summary>
         public EventQueue Queue => queue;
+
+        /// <summary>
+        /// What is queued and held and how sending goes. Reads the queue folder, so call it at most a few times a
+        /// second, not every frame. Any thread.
+        /// </summary>
+        public HintDotStatus Status()
+        {
+            int heldCount;
+            lock (gate)
+            {
+                heldCount = held.Count;
+            }
+
+            return new HintDotStatus(queue.Count(), heldCount, dispatcher.State);
+        }
 
         /// <summary>
         /// The freeze watch, for tests: <c>null</c> until collecting starts, and always when
@@ -200,8 +216,14 @@ namespace HintDotSdk.Core
         {
             lock (gate)
             {
-                if (!Open() || !Collecting)
+                if (!Open())
                 {
+                    return;
+                }
+
+                if (!Collecting)
+                {
+                    Info("Dropped \"" + name + "\": " + (state.OptedOut ? "the player opted out." : "the player said no."));
                     return;
                 }
 
@@ -343,6 +365,7 @@ namespace HintDotSdk.Core
          */
         private void Release()
         {
+            Info("The player said yes: " + held.Count + " held event(s) queued under the new install id.");
             string lastSession = null;
             foreach (HintDotEvent e in held)
             {
@@ -831,6 +854,15 @@ namespace HintDotSdk.Core
 
             queue.Append(e.ToJson(), EventQueue.IsEssential(name));
             writer?.Signal();
+            Info("Queued \"" + name + "\".");
+        }
+
+        private void Info(string message)
+        {
+            if (config.VerboseLog)
+            {
+                log.Info(message);
+            }
         }
 
         private void Hold(HintDotEvent e)
@@ -847,6 +879,7 @@ namespace HintDotSdk.Core
             }
 
             held.Add(e);
+            Info("Held \"" + e.Name + "\" until the player answers.");
         }
 
         /*

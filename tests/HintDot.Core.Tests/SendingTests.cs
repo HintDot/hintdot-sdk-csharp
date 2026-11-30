@@ -25,13 +25,19 @@ namespace HintDotSdk.Core.Tests
             transport = new FakeTransport();
             online = true;
             queue = new EventQueue(Path.Combine(temp.Path, "queue"), clock, log);
-            dispatcher = new Dispatcher(queue, transport, clock, () => online, log, new Random(1), new DispatcherSettings
+            dispatcher = Dispatcher(false);
+        }
+
+        private Dispatcher Dispatcher(bool verbose)
+        {
+            return new Dispatcher(queue, transport, clock, () => online, log, new Random(1), new DispatcherSettings
             {
                 Url = "http://localhost:8080/api/v1/events",
                 ApiKey = "key",
                 Sdk = "unity/0.1.0",
                 Debug = false,
                 Interval = TimeSpan.FromSeconds(30),
+                Verbose = verbose,
             });
         }
 
@@ -291,6 +297,73 @@ namespace HintDotSdk.Core.Tests
 
             Assert.That(queue.Oldest(), Is.Null);
             Assert.That(log.Warnings, Has.Some.Contains("413"));
+        }
+
+        /* Scenario D1. */
+        [Test]
+        public void TheVerboseLogSaysOfflineOnce()
+        {
+            dispatcher = Dispatcher(true);
+            Queue(1);
+            online = false;
+            for (int i = 0; i < 3; i++)
+            {
+                dispatcher.Flush();
+                dispatcher.Tick();
+            }
+
+            Assert.That(log.Infos, Is.EqualTo(new[] { "The device is offline: sending waits for the network." }));
+
+            online = true;
+            transport.Results.Enqueue(new HttpResult(0));
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(log.Infos[1], Does.StartWith("Sending 1 event(s) failed (no answer): next try in "));
+
+            online = false;
+            clock.Advance(SendPolicy.MaxBackoff);
+            dispatcher.Tick();
+            Assert.That(log.Infos, Has.Count.EqualTo(3), "offline again after a time online");
+        }
+
+        /* Scenario D2. */
+        [Test]
+        public void TheStatusTellsTheLastAnswerAndTheNextTry()
+        {
+            Assert.That(dispatcher.State.LastStatus, Is.Null);
+            Assert.That(dispatcher.State.LastAnswerAt, Is.Null);
+
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(503));
+            dispatcher.Tick();
+            DateTime failedAt = clock.UtcNow;
+
+            SendState failed = dispatcher.State;
+            Assert.That(failed.LastStatus, Is.EqualTo(503));
+            Assert.That(failed.LastAnswerAt, Is.EqualTo(failedAt));
+            Assert.That(failed.RetryAt, Is.GreaterThan(failedAt));
+
+            clock.Advance(SendPolicy.MaxBackoff);
+            Assert.That(dispatcher.State.RetryAt, Is.Null, "the backoff is over");
+            dispatcher.Tick();
+
+            SendState sent = dispatcher.State;
+            Assert.That(sent.LastStatus, Is.EqualTo(202));
+            Assert.That(sent.LastAnswerAt, Is.EqualTo(clock.UtcNow));
+            Assert.That(sent.RetryAt, Is.Null);
+            Assert.That(sent.Stopped, Is.False);
+        }
+
+        /* Scenario D2. */
+        [Test]
+        public void TheStatusTellsAStoppedKey()
+        {
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(401));
+            dispatcher.Tick();
+
+            Assert.That(dispatcher.State.Stopped, Is.True);
+            Assert.That(dispatcher.State.LastStatus, Is.EqualTo(401));
         }
     }
 }

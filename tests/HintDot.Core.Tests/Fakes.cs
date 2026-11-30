@@ -17,16 +17,25 @@ namespace HintDotSdk.Core.Tests
         }
     }
 
-    /* Collects warnings. */
+    /* Collects warnings and info lines. */
     internal sealed class ListLog : ILog
     {
         public readonly List<string> Warnings = new List<string>();
+        public readonly List<string> Infos = new List<string>();
 
         public void Warn(string message)
         {
             lock (Warnings)
             {
                 Warnings.Add(message);
+            }
+        }
+
+        public void Info(string message)
+        {
+            lock (Infos)
+            {
+                Infos.Add(message);
             }
         }
     }

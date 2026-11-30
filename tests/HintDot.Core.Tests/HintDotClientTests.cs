@@ -30,7 +30,7 @@ namespace HintDotSdk.Core.Tests
         }
 
         private HintDotClient Client(HintDotMode mode, string version = "1.0.0", bool errors = true, Func<bool> isOnline = null,
-            string build = null, string crashFolder = null, bool watchHangs = false)
+            string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -45,6 +45,7 @@ namespace HintDotSdk.Core.Tests
                     Engine = "unity",
                     EngineVersion = "6000.6.8f1",
                     ReportErrors = errors,
+                    VerboseLog = verbose,
                 },
                 new HintDotHost
                 {
@@ -1117,6 +1118,66 @@ namespace HintDotSdk.Core.Tests
             Dictionary<string, object> end = Props(events[2]);
             Assert.That((long)end["engaged_ms"], Is.GreaterThanOrEqualTo(0L));
             Assert.That((long)end["duration_ms"], Is.GreaterThanOrEqualTo(0L));
+        }
+
+        /* Scenario D1. */
+        [Test]
+        public void TheVerboseLogIsQuietByDefault()
+        {
+            transport.Deferred = false;
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Track("level_start");
+            client.Flush();
+            client.Tick();
+            client.SetOptOut(true);
+            client.Track("level_complete");
+
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "a send happened");
+            Assert.That(log.Infos, Is.Empty);
+        }
+
+        /* Scenario D1. */
+        [Test]
+        public void TheVerboseLogNamesEachEventAndEachSend()
+        {
+            transport.Deferred = false;
+            HintDotClient client = Client(HintDotMode.Full, verbose: true);
+            client.Start();
+            client.Track("level_start");
+            Assert.That(log.Infos, Has.Some.EqualTo("Held \"level_start\" until the player answers."));
+
+            client.SetConsent(true);
+            Assert.That(log.Infos, Has.Some.EqualTo("The player said yes: 2 held event(s) queued under the new install id."));
+            client.Track("level_complete");
+            Assert.That(log.Infos, Has.Some.EqualTo("Queued \"level_complete\"."));
+
+            client.Tick();
+            Assert.That(log.Infos, Has.Some.EqualTo("Sent 4 event(s): HTTP 202."), "session_start, level_start, first_launch, level_complete");
+
+            client.SetConsent(false);
+            client.Track("level_fail");
+            Assert.That(log.Infos, Has.Some.EqualTo("Dropped \"level_fail\": the player said no."));
+            Assert.That(log.Warnings, Is.Empty);
+        }
+
+        /* Scenario D2. */
+        [Test]
+        public void TheStatusTellsQueuedAndHeldEvents()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.Track("level_start");
+
+            HintDotStatus waiting = client.Status();
+            Assert.That(waiting.Held, Is.EqualTo(2), "session_start and level_start");
+            Assert.That(waiting.Queued, Is.EqualTo(0));
+
+            client.SetConsent(true);
+            HintDotStatus granted = client.Status();
+            Assert.That(granted.Held, Is.EqualTo(0));
+            Assert.That(granted.Queued, Is.EqualTo(3), "the held two and first_launch");
+            Assert.That(granted.Sending.LastStatus, Is.Null, "nothing answered yet");
         }
     }
 }

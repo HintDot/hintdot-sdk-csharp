@@ -58,6 +58,12 @@ namespace HintDotSdk.Core
 
         /// <summary>Whether unhandled exceptions become <c>error</c> events.</summary>
         public bool ReportErrors = true;
+
+        /// <summary>
+        /// True to tell <see cref="ILog.Info"/> about every event queued, held or dropped and every send's
+        /// outcome, in any build. Off by default: warnings only.
+        /// </summary>
+        public bool VerboseLog;
     }
 
     /// <summary>

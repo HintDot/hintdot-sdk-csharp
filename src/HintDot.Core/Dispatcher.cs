@@ -21,6 +21,9 @@ namespace HintDotSdk.Core
 
         /// <summary>How often to look for queued batches while nothing else asks for a send.</summary>
         public TimeSpan Interval;
+
+        /// <summary>True to tell <see cref="ILog.Info"/> each send's outcome and going offline.</summary>
+        public bool Verbose;
     }
 
     /// <summary>
@@ -49,12 +52,16 @@ namespace HintDotSdk.Core
         private int failures;
         private DateTime nextLook = DateTime.MinValue;
         private DateTime backoffUntil = DateTime.MinValue;
+        private int? lastStatus;
+        private DateTime? lastAnswerAt;
+        private bool offline;
 
         /// <param name="queue">the batches to send</param>
         /// <param name="transport">sends a request</param>
         /// <param name="clock">the device time for <c>sent_at</c>, the interval and the backoff</param>
         /// <param name="isOnline">false while the device has no network at all. Checked before each attempt</param>
-        /// <param name="log">told about dropped batches and a rejected key</param>
+        /// <param name="log">told about dropped batches and a rejected key, and with
+        /// <see cref="DispatcherSettings.Verbose"/> about each outcome</param>
         /// <param name="random">the backoff jitter</param>
         /// <param name="settings">the endpoint and the batch envelope</param>
         public Dispatcher(EventQueue queue, ITransport transport, IClock clock, Func<bool> isOnline, ILog log,
@@ -84,6 +91,19 @@ namespace HintDotSdk.Core
             }
         }
 
+        /// <summary>The last answer, a running backoff and a stop, as one consistent snapshot.</summary>
+        public SendState State
+        {
+            get
+            {
+                lock (gate)
+                {
+                    DateTime? retryAt = backoffUntil > clock.UtcNow ? backoffUntil : (DateTime?)null;
+                    return new SendState(lastStatus, lastAnswerAt, retryAt, stopped);
+                }
+            }
+        }
+
         /// <summary>
         /// Starts an attempt when one is due: the interval has passed or <see cref="Flush"/> was
         /// called, no backoff is running, no request is in flight, and the device is online. Seals the
@@ -104,8 +124,16 @@ namespace HintDotSdk.Core
                 nextLook = now + settings.Interval;
                 if (!isOnline())
                 {
+                    if (!offline)
+                    {
+                        offline = true;
+                        Info("The device is offline: sending waits for the network.");
+                    }
+
                     return;
                 }
+
+                offline = false;
 
                 queue.Seal();
                 file = queue.Oldest();
@@ -150,9 +178,12 @@ namespace HintDotSdk.Core
                 inFlight = false;
                 SendDecision decision = SendPolicy.Decide(result, failures + 1, random);
                 DateTime now = clock.UtcNow;
+                lastStatus = result.Status;
+                lastAnswerAt = now;
                 switch (decision.Action)
                 {
                     case SendAction.Delete:
+                        Info("Sent " + file.Lines.Count + " event(s): HTTP " + result.Status + ".");
                         LogRefused(file, result.Body);
                         queue.Delete(file);
                         break;
@@ -168,7 +199,14 @@ namespace HintDotSdk.Core
                             /* The batch stays whole: it is split at a later attempt, after a pause as for a failed send. */
                             failures++;
                             backoffUntil = now + SendPolicy.Backoff(failures, random);
+                            Info("A batch of " + file.Lines.Count + " event(s) is too large (HTTP 413) and could not be "
+                                 + "split now: next try in " + Seconds(backoffUntil - now) + ".");
                             return;
+                        }
+
+                        if (outcome == SplitOutcome.Split)
+                        {
+                            Info("A batch of " + file.Lines.Count + " event(s) is too large (HTTP 413): split in two, the halves go next.");
                         }
 
                         if (outcome == SplitOutcome.SingleEvent)
@@ -186,6 +224,9 @@ namespace HintDotSdk.Core
                     case SendAction.Retry:
                         failures++;
                         backoffUntil = now + decision.Delay;
+                        Info("Sending " + file.Lines.Count + " event(s) failed ("
+                             + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + "): next try in "
+                             + Seconds(decision.Delay) + ".");
                         return;
                 }
 
@@ -226,6 +267,19 @@ namespace HintDotSdk.Core
                          + (string.IsNullOrEmpty(field) ? "" : " (" + field + ")")
                          + ".");
             }
+        }
+
+        private void Info(string message)
+        {
+            if (settings.Verbose)
+            {
+                log.Info(message);
+            }
+        }
+
+        private static string Seconds(TimeSpan span)
+        {
+            return Math.Ceiling(span.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + " s";
         }
 
         private static string EventName(string line)

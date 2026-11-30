@@ -1,8 +1,18 @@
 # Changelog
 
-## 0.1.0
+## 0.1.0-rc.2
 
-First public release.
+Changes since rc.1:
+
+- **Verbose log:** `HintDotConfig.VerboseLog` sends every event queued, held or dropped and every send's
+  outcome to `ILog.Info`. Off by default.
+- **`HintDotClient.Status()`:** the events queued and held, the last answer, the next try during a
+  backoff and a stop after 401.
+- **`ILog` has a new method `Info`.** A custom `ILog` written for rc.1 must implement it.
+
+## 0.1.0-rc.1
+
+First release candidate.
 
 - **Disk queue** with batches and backoff. A full queue (10 MB) drops ordinary events first and keeps
   `session_start`, `session_end` and `crash`. A batch that cannot be read stays whole, and a file that

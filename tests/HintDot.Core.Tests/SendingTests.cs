@@ -28,7 +28,7 @@ namespace HintDotSdk.Core.Tests
             dispatcher = Dispatcher(false);
         }
 
-        private Dispatcher Dispatcher(bool verbose)
+        private Dispatcher Dispatcher(bool verbose, TimeSpan? interval = null)
         {
             return new Dispatcher(queue, transport, clock, () => online, log, new Random(1), new DispatcherSettings
             {
@@ -36,7 +36,7 @@ namespace HintDotSdk.Core.Tests
                 ApiKey = "key",
                 Sdk = "unity/0.1.0",
                 Debug = false,
-                Interval = TimeSpan.FromSeconds(30),
+                Interval = interval ?? TimeSpan.FromSeconds(30),
                 Verbose = verbose,
             });
         }
@@ -153,6 +153,45 @@ namespace HintDotSdk.Core.Tests
             dispatcher.Tick();
             Assert.That(transport.Requests, Has.Count.EqualTo(2));
             Assert.That(queue.Oldest(), Is.Null, "the second attempt was answered 202");
+        }
+
+        /* Scenario N14: a flush during a request is not dropped by the answer's interval. */
+        [Test]
+        public void AFlushDuringARequestSendsRightAfterTheAnswer()
+        {
+            transport.Deferred = true;
+            Queue(1);
+            dispatcher.Tick();
+            Queue(2);
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "one request at a time");
+
+            transport.Answer(new HttpResult(202));
+            dispatcher.Tick();
+
+            Assert.That(transport.Requests, Has.Count.EqualTo(2), "not 30 s after the answer");
+            Assert.That(transport.Events(1).Select(e => (string)e["event_id"]), Is.EqualTo(new[] { "id-2" }));
+        }
+
+        /* Scenario N14: a flush during a backoff sends when the backoff ends, not at the longer interval. */
+        [Test]
+        public void AFlushDuringABackoffSendsWhenTheBackoffEnds()
+        {
+            dispatcher = Dispatcher(false, TimeSpan.FromMinutes(10));
+            Queue(1);
+            transport.Results.Enqueue(new HttpResult(0));
+            dispatcher.Tick();
+            dispatcher.Flush();
+            DateTime retryAt = dispatcher.State.RetryAt.Value;
+
+            clock.UtcNow = retryAt - TimeSpan.FromMilliseconds(1);
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "the backoff holds");
+
+            clock.UtcNow = retryAt;
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(2), "at the end of the backoff");
         }
 
         [Test]

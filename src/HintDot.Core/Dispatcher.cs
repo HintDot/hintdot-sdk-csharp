@@ -56,6 +56,9 @@ namespace HintDotSdk.Core
         private DateTime? lastAnswerAt;
         private bool offline;
 
+        /* Kept across a request in flight, a backoff and going offline, so the answer's interval cannot drop it. */
+        private bool flushRequested;
+
         /// <param name="queue">the batches to send</param>
         /// <param name="transport">sends a request</param>
         /// <param name="clock">the device time for <c>sent_at</c>, the interval and the backoff</param>
@@ -116,7 +119,7 @@ namespace HintDotSdk.Core
             lock (gate)
             {
                 DateTime now = clock.UtcNow;
-                if (inFlight || stopped || now < backoffUntil || now < nextLook)
+                if (inFlight || stopped || now < backoffUntil || (now < nextLook && !flushRequested))
                 {
                     return;
                 }
@@ -134,6 +137,8 @@ namespace HintDotSdk.Core
                 }
 
                 offline = false;
+                /* Asked for and now answered: the queue is looked at, whatever the outcome. */
+                flushRequested = false;
 
                 queue.Seal();
                 file = queue.Oldest();
@@ -150,24 +155,26 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
-        /// Makes the next <see cref="Tick"/> send without waiting for the interval. A running backoff
-        /// is kept: the server asked for the pause.
+        /// Makes the next <see cref="Tick"/> that may send do so without waiting for the interval: at once,
+        /// after the answer to a request in flight, at the end of a running backoff (the server asked for
+        /// the pause), or when the device is back online.
         /// </summary>
         public void Flush()
         {
             lock (gate)
             {
-                nextLook = DateTime.MinValue;
+                flushRequested = true;
             }
         }
 
-        /// <summary>Forgets the backoff: the queue was cleared, there is nothing to back off for.</summary>
+        /// <summary>Forgets the backoff and a pending <see cref="Flush"/>: the queue was cleared, there is nothing to send.</summary>
         public void Reset()
         {
             lock (gate)
             {
                 failures = 0;
                 backoffUntil = DateTime.MinValue;
+                flushRequested = false;
             }
         }
 

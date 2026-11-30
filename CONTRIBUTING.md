@@ -15,7 +15,8 @@ Never paste an API key or a player's data into an issue.
 Please open an issue first and wait for an answer before writing code: the SDKs share one wire format
 and one set of rules with the HintDot server, so a change here is often a change in every SDK.
 
-A pull request we agreed on:
+Open the pull request against `dev`, not `main`: `main` holds only released versions. A pull request we
+agreed on:
 
 - keeps the public calls from throwing: analytics never breaks the game or app
 - adds no third-party dependency

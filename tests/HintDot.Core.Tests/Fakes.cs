@@ -9,7 +9,20 @@ namespace HintDotSdk.Core.Tests
     /* A clock the test moves by hand. */
     internal sealed class FakeClock : IClock
     {
-        public DateTime UtcNow { get; set; } = new DateTime(2026, 11, 21, 12, 0, 0, DateTimeKind.Utc);
+        private DateTime now = new DateTime(2026, 11, 21, 12, 0, 0, DateTimeKind.Utc);
+
+        /* Called at every read: a test looks at what is on disk in the middle of an SDK call. */
+        public Action OnRead;
+
+        public DateTime UtcNow
+        {
+            get
+            {
+                OnRead?.Invoke();
+                return now;
+            }
+            set => now = value;
+        }
 
         public void Advance(TimeSpan by)
         {

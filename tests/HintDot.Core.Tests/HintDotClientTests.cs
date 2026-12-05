@@ -421,6 +421,45 @@ namespace HintDotSdk.Core.Tests
             Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
         }
 
+        /*
+         * Scenario C11: the process dies after the new id and session count are stored and first_launch is
+         * queued, before the state that says so. The state put back is the one the SDK wrote at that point.
+         */
+        [Test]
+        public void AFirstLaunchRepeatedAfterAKillIsInSessionTwo()
+        {
+            HintDotClient killed = Client(HintDotMode.Full);
+            killed.Start();
+            killed.SetConsent(false);
+            string path = Path.Combine(killed.Directory, "state.json");
+            string stored = null;
+            clock.OnRead = () =>
+            {
+                string state = File.ReadAllText(path);
+                if (JsonReader.TryParseObject(state)["install_id"] != null)
+                {
+                    stored ??= state;
+                }
+            };
+            killed.SetConsent(true);
+            clock.OnRead = null;
+            Assert.That(stored, Is.Not.Null, "the id is stored before first_launch is queued");
+            Assert.That(JsonReader.TryParseObject(stored)["first_launch_sent"], Is.False);
+            Assert.That(Names(Queued(killed)), Is.EqualTo(new[] { "session_start", "first_launch" }));
+            File.WriteAllText(path, stored);
+            clock.Advance(TimeSpan.FromMinutes(3));
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(events.Select(e => e["install_id"]).Distinct().Count(), Is.EqualTo(1), "the same install");
+            Assert.That(events.Where(e => (string)e["name"] == "first_launch").Select(e => e["session_num"]),
+                Is.EqualTo(new[] { 1L, 2L }));
+            Assert.That(events.Where(e => (string)e["name"] == "session_start").Select(e => e["session_num"]),
+                Is.EqualTo(new[] { 1L, 2L }), "one first session");
+        }
+
         [Test]
         public void DurationIsTheWholeSpanAndEngagedTimeOnlyFocusedAndNotPaused()
         {
@@ -856,14 +895,14 @@ namespace HintDotSdk.Core.Tests
             Assert.That(transport.Requests, Has.Count.EqualTo(1), "leftovers and the new session go at once");
             transport.Answer(new HttpResult(202));
 
-            client.Track("level_start");
+            client.Track("shop_open");
             client.Tick();
             Assert.That(transport.Requests, Has.Count.EqualTo(1), "the interval has not passed");
 
             client.OnFocus(false);
             Assert.That(transport.Requests, Has.Count.EqualTo(2), "focus loss sends without a tick");
             Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
-            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "level_start", "heartbeat" }));
+            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "shop_open", "heartbeat" }));
         }
 
         [Test]
@@ -1020,6 +1059,27 @@ namespace HintDotSdk.Core.Tests
             Dictionary<string, object> end = Props(events[1]);
             Assert.That(end["reason"], Is.EqualTo("quit"));
             Assert.That(end["duration_ms"], Is.EqualTo(3000L));
+        }
+
+        /* Scenario N13. */
+        [TestCase("level_start")]
+        [TestCase("level_complete")]
+        [TestCase("level_fail")]
+        public void ALevelEventIsSentWithTheNextTick(string level)
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Tick();
+            transport.Answer(new HttpResult(202));
+
+            client.Track("shop_open");
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1), "an ordinary event waits for the interval");
+
+            client.Track(level, new Dictionary<string, object> { ["level"] = "1" });
+            client.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(2));
+            Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "shop_open", level }));
         }
 
         /* Scenario C5. */

@@ -52,6 +52,15 @@ namespace HintDotSdk.Core
         /// </summary>
         public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
 
+        /// <summary>The recommended event for starting a level, with <c>level</c>.</summary>
+        public const string LevelStartEvent = "level_start";
+
+        /// <summary>The recommended event for completing a level, with <c>level</c> and optional <c>time_sec</c>.</summary>
+        public const string LevelCompleteEvent = "level_complete";
+
+        /// <summary>The recommended event for failing a level, with <c>level</c> and optional <c>reason</c>.</summary>
+        public const string LevelFailEvent = "level_fail";
+
         /// <summary>The name of the SDK's keep-alive event.</summary>
         public const string HeartbeatEvent = "heartbeat";
 
@@ -209,6 +218,8 @@ namespace HintDotSdk.Core
         /// (<see cref="EventRules"/>). Dropped silently while the player has opted out. An event the game sends
         /// while the SDK holds it unfocused or paused marks it active again (a <c>heartbeat</c> with
         /// <c>focused: true</c>): the game is being played, whatever focus the engine last reported.
+        /// The level events (<see cref="LevelStartEvent"/>, <see cref="LevelCompleteEvent"/>,
+        /// <see cref="LevelFailEvent"/>) are sent with the next <see cref="Tick"/>, the others at the send interval.
         /// </summary>
         /// <param name="name">the event name</param>
         /// <param name="props">custom properties, may be <c>null</c>. Copied, so the caller may reuse it</param>
@@ -236,6 +247,11 @@ namespace HintDotSdk.Core
                 DateTime now = host.Clock.UtcNow;
                 Wake(now);
                 TrackLocked(name, clean, now);
+                /* A funnel step: a player who quits before the interval and never returns would lose it. */
+                if (name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent)
+                {
+                    dispatcher.Flush();
+                }
             }
         }
 

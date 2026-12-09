@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Frame rate:** `HintDotClient.Frame()`, called once per rendered frame, counts the frames of each second
+  of play. `session_end` carries the session's median FPS, its 5th percentile, the seconds measured and the
+  slow ones (fewer than 27 frames). A second some part of which the game was unfocused, paused or loading is
+  left out. A crashed or killed session sends what it counted by its last save. `HintDotConfig.CollectFps`
+  turns it off.
+- **`HintDotClient.SetLoading(bool)`** marks a load the game blocks on, so its seconds are left out.
+- **`HintDotClient.SetQuality(string)`:** the game's quality level, sent on `session_end`.
+
 ## 0.1.0-rc.3
 
 Changes since rc.2:

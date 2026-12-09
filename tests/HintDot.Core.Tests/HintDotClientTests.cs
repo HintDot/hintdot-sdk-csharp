@@ -30,7 +30,8 @@ namespace HintDotSdk.Core.Tests
         }
 
         private HintDotClient Client(HintDotMode mode, string version = "1.0.0", bool errors = true, Func<bool> isOnline = null,
-            string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false)
+            string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
+            bool collectFps = true)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -46,6 +47,7 @@ namespace HintDotSdk.Core.Tests
                     EngineVersion = "6000.6.8f1",
                     ReportErrors = errors,
                     VerboseLog = verbose,
+                    CollectFps = collectFps,
                 },
                 new HintDotHost
                 {
@@ -1238,6 +1240,108 @@ namespace HintDotSdk.Core.Tests
             Assert.That(granted.Held, Is.EqualTo(0));
             Assert.That(granted.Queued, Is.EqualTo(3), "the held two and first_launch");
             Assert.That(granted.Sending.LastStatus, Is.Null, "nothing answered yet");
+        }
+        /* Frames at `fps` a second for `seconds` seconds, a tick after each, as the Unity layer calls them. */
+        private void Play(HintDotClient client, int fps, int seconds)
+        {
+            var step = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / fps);
+            for (int i = 0; i < fps * seconds; i++)
+            {
+                client.Frame();
+                client.Tick();
+                clock.Advance(step);
+            }
+        }
+
+        private Dictionary<string, object> EndOf(HintDotClient client)
+        {
+            return Props(Queued(client).Last(e => (string)e["name"] == "session_end"));
+        }
+
+        /* Scenarios F1 and F2: the played seconds reach session_end, the unfocused and the loading ones do not. */
+        [Test]
+        public void SessionEndCarriesTheFrameRateOfActiveSecondsOnly()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Play(client, 50, 5);
+            client.OnFocus(false);
+            Play(client, 20, 3);
+            client.OnFocus(true);
+            client.SetLoading(true);
+            Play(client, 10, 3);
+            client.SetLoading(false);
+            Play(client, 50, 5);
+            client.Quit();
+
+            Dictionary<string, object> end = EndOf(client);
+            Assert.That(end["fps_median"], Is.EqualTo(50L));
+            Assert.That(end["fps_low"], Is.EqualTo(50L), "no unfocused or loading second");
+            Assert.That(end["fps_slow_seconds"], Is.EqualTo(0L));
+            Assert.That((long)end["fps_seconds"], Is.InRange(6L, 9L));
+        }
+
+        /* Scenarios F3 and F5: no measured second, no frame rate, and the quality level all the same. */
+        [Test]
+        public void ASessionWithoutAMeasuredSecondSendsOnlyTheQuality()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.SetQuality("High");
+            client.Start();
+            client.Frame();
+            client.Quit();
+
+            Dictionary<string, object> end = EndOf(client);
+            Assert.That(end.Keys.Where(k => k.StartsWith("fps_")), Is.Empty);
+            Assert.That(end["quality"], Is.EqualTo("High"));
+        }
+
+        /* Scenario F5: the level handed in last is sent. */
+        [Test]
+        public void TheLastQualityLevelIsSent()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.SetQuality("Ultra");
+            Play(client, 50, 2);
+            client.SetQuality("Low");
+            client.Quit();
+
+            Assert.That(EndOf(client)["quality"], Is.EqualTo("Low"));
+        }
+
+        /* Scenario F4: a killed game's session sends the frames and quality saved with it. */
+        [Test]
+        public void ARecoveredSessionSendsTheSavedFrameRateAndQuality()
+        {
+            HintDotClient killed = Client(HintDotMode.Anonymous);
+            killed.SetQuality("Medium");
+            killed.Start();
+            Play(killed, 25, 25);
+
+            /* Saved at 10 s and 20 s. The last 5 seconds are lost with the process. No Quit. */
+            clock.Advance(TimeSpan.FromMinutes(3));
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+
+            Dictionary<string, object> end = Props(Queued(next).Single(e => (string)e["name"] == "session_end"));
+            Assert.That(end["reason"], Is.EqualTo("recovered"));
+            Assert.That(end["fps_median"], Is.EqualTo(25L));
+            Assert.That((long)end["fps_seconds"], Is.InRange(18L, 20L), "the seconds counted by the last save");
+            Assert.That(end["quality"], Is.EqualTo("Medium"));
+        }
+
+        /* Scenario F6: off by the setting, nothing counted or sent. */
+        [Test]
+        public void CollectFpsOffSendsNoFrameRate()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, collectFps: false);
+            client.Start();
+            Play(client, 50, 5);
+            client.Quit();
+
+            Assert.That(EndOf(client).Keys.Where(k => k.StartsWith("fps_")), Is.Empty);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain("frame_seconds"));
         }
     }
 }

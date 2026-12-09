@@ -17,6 +17,7 @@ namespace HintDotSdk.Core
     /// <para>
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
+    /// <see cref="Frame"/> once per rendered frame counts the frame rate.
     /// <see cref="Track"/> and <see cref="ReportError"/> may be called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
     /// </para>
@@ -89,6 +90,7 @@ namespace HintDotSdk.Core
         private readonly ErrorFilter errors = new ErrorFilter();
         private readonly object gate = new object();
         private readonly List<HintDotEvent> held = new List<HintDotEvent>();
+        private readonly FrameStats frameStats = new FrameStats();
 
         private QueueWriter writer;
         private bool heldFullWarned;
@@ -99,6 +101,8 @@ namespace HintDotSdk.Core
         private bool closed;
         private DateTime lastSave;
         private DateTime lastEmit;
+        private bool loading;
+        private string quality;
 
         /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
         public HintDotClient(HintDotConfig config, HintDotHost host)
@@ -487,6 +491,59 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
+        /// Counts one rendered frame of the open session. Call it once per frame from the main thread, before
+        /// <see cref="Tick"/>. Does nothing when <see cref="HintDotConfig.CollectFps"/> is off. A frame while the game
+        /// is unfocused, paused or loading (<see cref="SetLoading"/>) leaves its second out.
+        /// </summary>
+        public void Frame()
+        {
+            if (!config.CollectFps)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                if (!Open() || !Collecting || tracker.Current == null)
+                {
+                    return;
+                }
+
+                frameStats.Frame(host.Clock.UtcNow, tracker.Active && !loading);
+            }
+        }
+
+        /// <summary>
+        /// Marks a load the game blocks on, such as a scene load: <c>true</c> before it, <c>false</c> after it.
+        /// The seconds with any loading in them are left out of the frame rate. Optional: a game that never calls
+        /// it is measured whole.
+        /// </summary>
+        public void SetLoading(bool isLoading)
+        {
+            lock (gate)
+            {
+                if (loading != isLoading)
+                {
+                    loading = isLoading;
+                    frameStats.Spoil();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The game's quality level by name (<c>QualitySettings.names</c>), sent on <c>session_end</c> beside the
+        /// frame rate, so it can be told apart by quality. The last one handed in before the end is sent. Cut to the
+        /// server's value length. <c>null</c> or empty sends none.
+        /// </summary>
+        public void SetQuality(string name)
+        {
+            lock (gate)
+            {
+                quality = string.IsNullOrEmpty(name) ? null : EventRules.Cut(name, EventRules.MaxValueLength);
+            }
+        }
+
+        /// <summary>
         /// Unity's <c>OnApplicationFocus</c>. Losing focus queues a <c>heartbeat</c> with
         /// <c>focused: false</c> (the player stepped away, the game did not stop), saves the session
         /// and sends at once. Regaining it after 30 minutes ends the old session and starts a new one.
@@ -582,6 +639,7 @@ namespace HintDotSdk.Core
                 DateTime now = host.Clock.UtcNow;
                 bool wasActive = tracker.Active;
                 DateTime? quietSince = change(now);
+                frameStats.Spoil();
                 hangs?.Beat(now, tracker.Active);
                 if (quietSince.HasValue)
                 {
@@ -725,7 +783,7 @@ namespace HintDotSdk.Core
 
             try
             {
-                SessionSnapshot open = tracker.Current;
+                SessionSnapshot open = Snapshot();
                 if (!Open() || !Collecting || open == null)
                 {
                     return true;
@@ -787,6 +845,7 @@ namespace HintDotSdk.Core
         {
             tracker.Begin(UuidV7.New(now), now);
             errors.Reset();
+            frameStats.Reset();
             var device = new Dictionary<string, object>();
             try
             {
@@ -827,6 +886,7 @@ namespace HintDotSdk.Core
                 return;
             }
 
+            AddFrames(ended);
             Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);
             state.Session = null;
             Save();
@@ -834,9 +894,27 @@ namespace HintDotSdk.Core
 
         private void SaveSession(DateTime now)
         {
-            state.Session = tracker.Current;
+            state.Session = Snapshot();
             Save();
             lastSave = now;
+        }
+
+        /* The open session as it is saved: with the frames counted so far and the quality level. Null when none is open. */
+        private SessionSnapshot Snapshot()
+        {
+            SessionSnapshot open = tracker.Current;
+            if (open != null)
+            {
+                AddFrames(open);
+            }
+
+            return open;
+        }
+
+        private void AddFrames(SessionSnapshot session)
+        {
+            session.FrameSeconds = config.CollectFps ? frameStats.Histogram() : null;
+            session.Quality = quality;
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
@@ -923,17 +1001,25 @@ namespace HintDotSdk.Core
 
         /*
          * duration_ms is the span from session_start to session_end, the number a reader checks against the
-         * two timestamps. engaged_ms is the part of it the game was focused and not paused.
+         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate and
+         * quality level are the session's as last counted or saved.
          */
         private static Dictionary<string, object> SessionEndProps(SessionSnapshot ended, DateTime at, string reason)
         {
             long duration = Math.Max(0L, (long)(at - ended.StartedAt).TotalMilliseconds);
-            return new Dictionary<string, object>
+            var props = new Dictionary<string, object>
             {
                 ["duration_ms"] = duration,
                 ["engaged_ms"] = Math.Min(ended.EngagedMs, duration),
                 ["reason"] = reason,
             };
+            FrameStats.AddProps(ended.FrameSeconds, props);
+            if (ended.Quality != null)
+            {
+                props["quality"] = ended.Quality;
+            }
+
+            return props;
         }
 
         private static string KeyHash(string apiKey)

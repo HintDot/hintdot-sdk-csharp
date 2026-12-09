@@ -113,6 +113,16 @@ namespace HintDotSdk.Core
                     session["stalled_since"] = HintDotEvent.Iso(state.Session.StalledSince.Value);
                 }
 
+                if (state.Session.FrameSeconds != null)
+                {
+                    session["frame_seconds"] = state.Session.FrameSeconds;
+                }
+
+                if (state.Session.Quality != null)
+                {
+                    session["quality"] = state.Session.Quality;
+                }
+
                 json["session"] = session;
             }
 
@@ -148,6 +158,8 @@ namespace HintDotSdk.Core
                         EngagedMs = Number(session, "engaged_ms"),
                         NextSeq = Number(session, "next_seq"),
                         StalledSince = Time(Text(session, "stalled_since")),
+                        FrameSeconds = Counts(session, "frame_seconds"),
+                        Quality = Text(session, "quality"),
                     };
                 }
             }
@@ -176,6 +188,29 @@ namespace HintDotSdk.Core
         private static long Number(Dictionary<string, object> json, string key)
         {
             return json.TryGetValue(key, out object value) && value is long number ? number : 0;
+        }
+
+        /* A histogram as saved: whole numbers no lower than zero, at most FrameStats.MaxFps + 1. Null otherwise. */
+        private static long[] Counts(Dictionary<string, object> json, string key)
+        {
+            if (!json.TryGetValue(key, out object value) || !(value is List<object> items)
+                || items.Count == 0 || items.Count > FrameStats.MaxFps + 1)
+            {
+                return null;
+            }
+
+            var counts = new long[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!(items[i] is long count) || count < 0)
+                {
+                    return null;
+                }
+
+                counts[i] = count;
+            }
+
+            return counts;
         }
 
         private static DateTime? Time(string text)

@@ -64,6 +64,12 @@ namespace HintDotSdk.Core
         /// outcome, in any build. Off by default: warnings only.
         /// </summary>
         public bool VerboseLog;
+
+        /// <summary>
+        /// Whether <see cref="HintDotClient.Frame"/> counts frames, so <c>session_end</c> carries the session's
+        /// frame rate. On by default: one counter per frame on the main thread.
+        /// </summary>
+        public bool CollectFps = true;
     }
 
     /// <summary>

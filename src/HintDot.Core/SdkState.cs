@@ -38,6 +38,15 @@ namespace HintDotSdk.Core
         /// device time UTC. <c>null</c> otherwise.
         /// </summary>
         public DateTime? StalledSince;
+
+        /// <summary>
+        /// The seconds of play by frames counted in each (<see cref="FrameStats.Histogram"/>), so a recovered
+        /// session sends its frame rate. <c>null</c> when none were counted.
+        /// </summary>
+        public long[] FrameSeconds;
+
+        /// <summary>The game's quality level as last handed in (<see cref="HintDotClient.SetQuality"/>). <c>null</c> when none was.</summary>
+        public string Quality;
     }
 
     /// <summary>What the SDK keeps between launches in <c>state.json</c>.</summary>

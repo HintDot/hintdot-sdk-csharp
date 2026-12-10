@@ -29,9 +29,9 @@ namespace HintDotSdk.Core.Tests
             temp.Dispose();
         }
 
-        private HintDotClient Client(HintDotMode mode, string version = "1.0.0", bool errors = true, Func<bool> isOnline = null,
+        private HintDotClient Client(HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null,
             string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
-            bool collectFps = true)
+            bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -45,7 +45,7 @@ namespace HintDotSdk.Core.Tests
                     Sdk = "unity/0.1.0",
                     Engine = "unity",
                     EngineVersion = "6000.6.8f1",
-                    ReportErrors = errors,
+                    ReportLevel = level,
                     VerboseLog = verbose,
                     CollectFps = collectFps,
                 },
@@ -889,11 +889,85 @@ namespace HintDotSdk.Core.Tests
         [Test]
         public void ErrorsCanBeSwitchedOff()
         {
-            HintDotClient client = Client(HintDotMode.Anonymous, errors: false);
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.None);
             client.Start();
             client.ReportError("Exception", "boom", "");
+            client.ReportLog(HintDotLogType.Warning, "careful", "");
 
-            Assert.That(Names(Queued(client)), Does.Not.Contain("error"));
+            Assert.That(Names(Queued(client)), Has.None.AnyOf("error", "warning", "log"));
+        }
+
+        /* Scenario E8: each level sends what the ones before it send, exceptions from Exceptions up. */
+        [TestCase(HintDotReportLevel.Exceptions, new string[0])]
+        [TestCase(HintDotReportLevel.Errors, new[] { "error:LogError", "error:LogAssert" })]
+        [TestCase(HintDotReportLevel.Warnings, new[] { "error:LogError", "error:LogAssert", "warning:Warning" })]
+        [TestCase(HintDotReportLevel.Logs, new[] { "error:LogError", "error:LogAssert", "warning:Warning", "log:Log" })]
+        public void TheReportLevelPicksTheLogLinesSent(HintDotReportLevel level, string[] expected)
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: level);
+            client.Start();
+            client.ReportLog(HintDotLogType.Error, "Item missing from the catalog", "Game.Save.Load ()");
+            client.ReportLog(HintDotLogType.Assert, "Assertion failed", "");
+            client.ReportLog(HintDotLogType.Warning, "BoxCollider does not support negative scale or size.", "");
+            client.ReportLog(HintDotLogType.Log, "Level 3 loaded", "");
+            client.ReportError("NullReferenceException", "Object reference not set", "");
+
+            List<string> sent = Queued(client)
+                .Where(e => new[] { "error", "warning", "log" }.Contains((string)e["name"]))
+                .Select(e => e["name"] + ":" + Props(e)["type"]).ToList();
+            Assert.That(sent, Is.EqualTo(expected.Concat(new[] { "error:NullReferenceException" })));
+        }
+
+        /* Scenario E9: a logged line is told apart by its masked message, not its frame. */
+        [Test]
+        public void ALogLineIsToldApartByItsMessageNotItsFrame()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.Logs);
+            client.Start();
+            string update = "UnityEngine.Debug:LogWarning (object)\nGame.Player:Update () (at Assets/Player.cs:40)";
+            for (int frame = 0; frame < 60; frame++)
+            {
+                client.ReportLog(HintDotLogType.Warning, "Speed " + frame + " over the limit", update);
+            }
+
+            client.ReportLog(HintDotLogType.Warning, "Jump without ground", update);
+            client.ReportLog(HintDotLogType.Error, "Jump without ground", update);
+
+            List<Dictionary<string, object>> sent = Queued(client)
+                .Where(e => (string)e["name"] == "warning" || (string)e["name"] == "error").ToList();
+            Assert.That(sent.Select(e => e["name"] + ":" + Props(e)["message"]), Is.EqualTo(new[]
+            {
+                "warning:Speed 0 over the limit", "warning:Jump without ground", "error:Jump without ground",
+            }), "a line logged every frame goes once, another line of the same method goes too");
+            Assert.That(sent[0]["stack"], Is.EqualTo(update), "the stack has its own field");
+        }
+
+        /* Scenario E10: warnings and other lines have caps of their own, logged errors share the exceptions'. */
+        [Test]
+        public void WarningsAndLogsHaveCapsOfTheirOwn()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.Logs);
+            client.Start();
+            for (int i = 0; i < 60; i++)
+            {
+                client.ReportLog(HintDotLogType.Warning, "warning " + (char)('a' + i % 26) + (char)('a' + i / 26), "");
+                client.ReportLog(HintDotLogType.Log, "line " + (char)('a' + i % 26) + (char)('a' + i / 26), "");
+            }
+
+            for (int i = 0; i < 40; i++)
+            {
+                client.ReportError("Exception" + i, "boom", "");
+            }
+
+            for (int i = 0; i < 20; i++)
+            {
+                client.ReportLog(HintDotLogType.Error, "error " + (char)('a' + i), "");
+            }
+
+            List<string> names = Names(Queued(client));
+            Assert.That(names.Count(n => n == "warning"), Is.EqualTo(ErrorFilter.MaxPerSession));
+            Assert.That(names.Count(n => n == "log"), Is.EqualTo(ErrorFilter.MaxPerSession));
+            Assert.That(names.Count(n => n == "error"), Is.EqualTo(ErrorFilter.MaxPerSession));
         }
 
         [Test]

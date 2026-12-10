@@ -9,6 +9,13 @@
   turns it off.
 - **`HintDotClient.SetLoading(bool)`** marks a load the game blocks on, so its seconds are left out.
 - **`HintDotClient.SetQuality(string)`:** the game's quality level, sent on `session_end`.
+- **Log lines:** `HintDotClient.ReportLog(HintDotLogType, message, stack)` sends a line of the game's log: an
+  error or a failed assertion as an `error` event (type `LogError` or `LogAssert`), a warning as a `warning` event,
+  any other line as a `log` event. `HintDotConfig.ReportLevel` picks what is sent: `None`, `Exceptions`, `Errors`,
+  `Warnings` (the default) or `Logs`. Each distinct line is sent once per session, told apart by its message. Warnings
+  and other lines have a cap of 50 each, so they never crowd out the errors.
+- **Breaking: `HintDotConfig.ReportErrors` is gone.** `ReportLevel = HintDotReportLevel.None` sends no error,
+  `Exceptions` only unhandled exceptions, as `ReportErrors` did.
 - **Fix: engaged time was about 3% short at 60 FPS**, more at higher frame rates. Each `Tick` dropped the
   fraction of a millisecond since the last one. It is now carried to the next.
 

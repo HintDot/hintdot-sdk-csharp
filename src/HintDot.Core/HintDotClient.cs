@@ -88,6 +88,10 @@ namespace HintDotSdk.Core
         private readonly Dispatcher dispatcher;
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
+
+        /* Warnings and other log lines have caps of their own, so they never crowd out the errors. */
+        private readonly ErrorFilter warnings = new ErrorFilter();
+        private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
         private readonly List<HintDotEvent> held = new List<HintDotEvent>();
         private readonly FrameStats frameStats = new FrameStats();
@@ -286,34 +290,91 @@ namespace HintDotSdk.Core
         /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones. The type and message
         /// are cut to <see cref="EventRules.MaxValueLength"/> characters, the stack (sent in its own
         /// field, not as a property) to <see cref="EventRules.MaxStackLength"/>. Ignored when
-        /// <see cref="HintDotConfig.ReportErrors"/> is off.
+        /// <see cref="HintDotConfig.ReportLevel"/> is <see cref="HintDotReportLevel.None"/>.
         /// </summary>
         public void ReportError(string type, string message, string stack)
         {
             lock (gate)
             {
-                if (!config.ReportErrors || !Open() || !Collecting)
+                if (config.ReportLevel < HintDotReportLevel.Exceptions || !Open() || !Collecting)
                 {
                     return;
                 }
 
-                DateTime now = host.Clock.UtcNow;
-                EnsureSession(now);
-                /* The frames come from the stack as sent, so the reader sees the frames the group is keyed by. */
-                string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
-                List<StackFrame> frames = StackParser.Parse(sent);
-                string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
-                if (!errors.Admit(type, cutMessage, frames))
-                {
-                    return;
-                }
-
-                TrackLocked("error", new Dictionary<string, object>
-                {
-                    ["message"] = cutMessage,
-                    ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
-                }, now, sent, frames);
+                QueueFault("error", type, message, stack, errors, false);
             }
+        }
+
+        /// <summary>
+        /// Queues a line of the game's log when <see cref="HintDotConfig.ReportLevel"/> takes its kind: an
+        /// error or a failed assertion as an <c>error</c> event (type <c>LogError</c> or <c>LogAssert</c>), a warning
+        /// as a <c>warning</c> event, any other line as a <c>log</c> event, each with its stack parsed into
+        /// <c>frames</c>. Once per type and masked message per session (<see cref="ErrorFilter.AdmitLogged"/>):
+        /// a line logged every frame is sent once. Logged errors share the cap of
+        /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones with exceptions, warnings and other lines have
+        /// one each. Cut as <see cref="ReportError"/> cuts.
+        /// </summary>
+        public void ReportLog(HintDotLogType type, string message, string stack)
+        {
+            lock (gate)
+            {
+                if (config.ReportLevel < LevelOf(type) || !Open() || !Collecting)
+                {
+                    return;
+                }
+
+                switch (type)
+                {
+                    case HintDotLogType.Error:
+                        QueueFault("error", "LogError", message, stack, errors, true);
+                        break;
+                    case HintDotLogType.Assert:
+                        QueueFault("error", "LogAssert", message, stack, errors, true);
+                        break;
+                    case HintDotLogType.Warning:
+                        QueueFault("warning", "Warning", message, stack, warnings, true);
+                        break;
+                    default:
+                        QueueFault("log", "Log", message, stack, logs, true);
+                        break;
+                }
+            }
+        }
+
+        /* The lowest report level that sends a log line of this kind. */
+        private static HintDotReportLevel LevelOf(HintDotLogType type)
+        {
+            switch (type)
+            {
+                case HintDotLogType.Error:
+                case HintDotLogType.Assert:
+                    return HintDotReportLevel.Errors;
+                case HintDotLogType.Warning:
+                    return HintDotReportLevel.Warnings;
+                default:
+                    return HintDotReportLevel.Logs;
+            }
+        }
+
+        /* Queues an exception or a log line once its filter admits it. Called under the lock, collecting. */
+        private void QueueFault(string name, string type, string message, string stack, ErrorFilter filter, bool logged)
+        {
+            DateTime now = host.Clock.UtcNow;
+            EnsureSession(now);
+            /* The frames come from the stack as sent, so the reader sees the frames the group is keyed by. */
+            string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
+            List<StackFrame> frames = StackParser.Parse(sent);
+            string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
+            if (!(logged ? filter.AdmitLogged(type, cutMessage) : filter.Admit(type, cutMessage, frames)))
+            {
+                return;
+            }
+
+            TrackLocked(name, new Dictionary<string, object>
+            {
+                ["message"] = cutMessage,
+                ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
+            }, now, sent, frames);
         }
 
         /// <summary>
@@ -845,6 +906,8 @@ namespace HintDotSdk.Core
         {
             tracker.Begin(UuidV7.New(now), now);
             errors.Reset();
+            warnings.Reset();
+            logs.Reset();
             frameStats.Reset();
             var device = new Dictionary<string, object>();
             try

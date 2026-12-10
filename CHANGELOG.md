@@ -9,6 +9,8 @@
   turns it off.
 - **`HintDotClient.SetLoading(bool)`** marks a load the game blocks on, so its seconds are left out.
 - **`HintDotClient.SetQuality(string)`:** the game's quality level, sent on `session_end`.
+- **Fix: engaged time was about 3% short at 60 FPS**, more at higher frame rates. Each `Tick` dropped the
+  fraction of a millisecond since the last one. It is now carried to the next.
 
 ## 0.1.0-rc.3
 

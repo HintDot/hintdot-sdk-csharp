@@ -486,6 +486,25 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Props(end)["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(13).TotalMilliseconds));
         }
 
+        /* Scenario S9: a game ticks every frame, 16.67 ms apart at 60 FPS. */
+        [Test]
+        public void EngagedTimeKeepsTheFractionsOfAMillisecondBetweenFrames()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int frame = 0; frame < 60; frame++)
+            {
+                clock.Advance(TimeSpan.FromTicks(166667));
+                client.Tick();
+            }
+
+            client.Quit();
+
+            Dictionary<string, object> end = Queued(client).Last();
+            Assert.That(Props(end)["duration_ms"], Is.EqualTo(1000L));
+            Assert.That(Props(end)["engaged_ms"], Is.EqualTo(1000L));
+        }
+
         [Test]
         public void AGameEventWhileUnfocusedMarksTheGameActiveAgain()
         {

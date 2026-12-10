@@ -22,6 +22,9 @@ namespace HintDotSdk.Core
         private bool focused = true;
         private bool paused;
         private DateTime mark;
+
+        /* Engaged ticks short of a whole millisecond, carried to the next call: a game calls every frame. */
+        private long engagedRemainder;
         private DateTime? inactiveSince;
         private SessionSnapshot current;
 
@@ -36,6 +39,7 @@ namespace HintDotSdk.Core
         {
             current = new SessionSnapshot { Id = id, StartedAt = now, LastActivity = now };
             mark = now;
+            engagedRemainder = 0;
             inactiveSince = Active ? (DateTime?)null : now;
         }
 
@@ -76,7 +80,9 @@ namespace HintDotSdk.Core
 
                 if (gap > TimeSpan.Zero)
                 {
-                    current.EngagedMs += (long)gap.TotalMilliseconds;
+                    long ticks = engagedRemainder + gap.Ticks;
+                    current.EngagedMs += ticks / TimeSpan.TicksPerMillisecond;
+                    engagedRemainder = ticks % TimeSpan.TicksPerMillisecond;
                 }
 
                 current.LastActivity = now;

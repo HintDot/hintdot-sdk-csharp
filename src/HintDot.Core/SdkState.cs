@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace HintDotSdk.Core
 {
@@ -88,5 +89,22 @@ namespace HintDotSdk.Core
 
         /// <summary>The open session, or <c>null</c> when the last one ended properly.</summary>
         public SessionSnapshot Session;
+
+        /// <summary>
+        /// The install's counts per level, by the <c>level</c> property as text: what <c>attempt</c> and
+        /// <c>passes</c> on the level events are made of. At most <see cref="HintDotClient.MaxCountedLevels"/>.
+        /// Never <c>null</c>.
+        /// </summary>
+        public Dictionary<string, LevelCount> Levels = new Dictionary<string, LevelCount>();
+    }
+
+    /// <summary>One level's counts on this install.</summary>
+    public sealed class LevelCount
+    {
+        /// <summary>The <c>level_start</c> events sent for the level.</summary>
+        public long Starts;
+
+        /// <summary>The <c>level_complete</c> events sent for the level.</summary>
+        public long Passes;
     }
 }

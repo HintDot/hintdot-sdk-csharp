@@ -1436,5 +1436,211 @@ namespace HintDotSdk.Core.Tests
             Assert.That(EndOf(client).Keys.Where(k => k.StartsWith("fps_")), Is.Empty);
             Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain("frame_seconds"));
         }
+
+        private static void Level(HintDotClient client, string name, object level, Dictionary<string, object> more = null)
+        {
+            var props = new Dictionary<string, object> { ["level"] = level };
+            if (more != null)
+            {
+                foreach (KeyValuePair<string, object> entry in more)
+                {
+                    props[entry.Key] = entry.Value;
+                }
+            }
+
+            client.Track(name, props);
+        }
+
+        /* The (attempt, passes) of the queued level events, in order. Null for an event without them. */
+        private List<string> Counts(HintDotClient client)
+        {
+            return Queued(client).Where(e => ((string)e["name"]).StartsWith("level_")).Select(e =>
+            {
+                Dictionary<string, object> props = Props(e);
+                return props.ContainsKey("attempt") ? props["attempt"] + "/" + props["passes"] : null;
+            }).ToList();
+        }
+
+        /* Scenario L1: two tries to the first pass, then a replay. Another level counts on its own. */
+        [Test]
+        public void LevelEventsCarryTheAttemptAndThePassesBeforeIt()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_fail", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", "2");
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0", "1/0", "2/0", "2/0", "3/1", "3/1", "1/0" }));
+            Assert.That(Props(Queued(client)[Queued(client).Count - 2])["attempt"], Is.EqualTo(3L),
+                "a number, so the server can count it");
+        }
+
+        /*
+         * Scenario L5: a complete that does not follow a start of its level is no win to the server, so it raises
+         * no pass: without a start, a second one, after another level's start. Each is warned about.
+         */
+        [Test]
+        public void ACompleteWithoutAnOpenStartRaisesNoPass()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_fail", 1);
+            Level(client, "level_start", 2);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "0/0", "1/0", "1/0", "1/1", "1/1", "1/0", "1/1", "2/1" }));
+            Assert.That(log.Warnings.Count(w => w.Contains("no open 'level_start'")), Is.EqualTo(4));
+        }
+
+        /* Scenario L5: a new session closes the open start, as the server pairs a session's events only. */
+        [Test]
+        public void ANewSessionClosesTheOpenStart()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            Level(client, "level_complete", 1);
+            client.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Level(next, "level_start", 1);
+            Level(next, "level_complete", 1);
+            next.Quit();
+
+            HintDotClient third = Client(HintDotMode.Anonymous);
+            third.Start();
+            Level(third, "level_complete", 1);
+            Level(third, "level_start", 1);
+
+            Assert.That(Counts(third), Is.EqualTo(new[] { "1/0", "1/0", "2/0", "2/0", "2/1", "3/1" }),
+                "one pass, from the second launch");
+        }
+
+        /* Scenario L1: the SDK's counts win over the game's own. */
+        [Test]
+        public void TheGamesOwnAttemptAndPassesAreReplaced()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", "boss", new Dictionary<string, object> { ["attempt"] = 9, ["passes"] = "x" });
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0" }));
+        }
+
+        /* Scenario L2: a relaunch goes on counting. */
+        [Test]
+        public void LevelCountsSurviveARelaunch()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            Level(first, "level_start", 1);
+            Level(first, "level_complete", 1);
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Level(next, "level_start", 1);
+
+            Assert.That(Counts(next).Last(), Is.EqualTo("2/1"));
+        }
+
+        /* Scenario L2: kept in memory until the yes, deleted by a no. */
+        [Test]
+        public void LevelCountsWaitForTheYesAndGoWithANo()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            Level(client, "level_start", 1);
+            Assert.That(File.Exists(Path.Combine(client.Directory, "state.json")), Is.False, "nothing on disk before the answer");
+
+            client.SetConsent(true);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0", "2/0" }), "the held start counted, the yes kept it");
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Contain("\"levels\""));
+
+            client.SetConsent(false);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain("\"levels\""));
+            client.SetConsent(true);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client).Last(), Is.EqualTo("1/0"), "a new install counts from zero");
+        }
+
+        /* Scenario L3: the anonymous id changes on Monday, the counts do not. */
+        [Test]
+        public void AnonymousLevelCountsOutliveTheWeeklyId()
+        {
+            clock.UtcNow = new DateTime(2026, 11, 29, 23, 0, 0, DateTimeKind.Utc); /* a Sunday */
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            string sunday = (string)Queued(client).Last()["anon_id"];
+
+            clock.Advance(TimeSpan.FromHours(2));
+            Level(client, "level_start", 1);
+
+            Assert.That(Queued(client).Last()["anon_id"], Is.Not.EqualTo(sunday));
+            Assert.That(Counts(client).Last(), Is.EqualTo("2/1"), "a replay the server could not see");
+        }
+
+        /* Scenario L4: no level, or no room under the cap: sent as the game gave it, with a warning for the room. */
+        [Test]
+        public void ALevelEventWithoutRoomOrLevelIsSentWithoutCounts()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Track("level_start");
+            var full = new Dictionary<string, object>();
+            for (int i = 0; i < EventRules.MaxProps - 1; i++)
+            {
+                full["p" + i] = i;
+            }
+
+            Level(client, "level_start", 1, full);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { null, null, "1/0" }), "the full start was not counted");
+            Assert.That(log.Warnings, Has.Exactly(1).Contains("no room"));
+        }
+
+        /* Scenario L4: levels past the cap are sent without counts, with one warning; counted ones go on. */
+        [Test]
+        public void LevelsPastTheCapAreNotCounted()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int i = 0; i < HintDotClient.MaxCountedLevels; i++)
+            {
+                Level(client, "level_start", i);
+            }
+
+            Level(client, "level_start", "one more");
+            Level(client, "level_start", "and another");
+            Level(client, "level_start", 0);
+
+            List<string> counts = Counts(client);
+            Assert.That(counts.Skip(HintDotClient.MaxCountedLevels), Is.EqualTo(new[] { null, null, "2/0" }));
+            Assert.That(log.Warnings.Count(w => w.Contains("levels are counted")), Is.EqualTo(1));
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            client.Quit();
+            next.Start();
+            Level(next, "level_start", "one more");
+            Assert.That(Counts(next).Last(), Is.Null, "the saved counts keep the cap");
+        }
     }
 }

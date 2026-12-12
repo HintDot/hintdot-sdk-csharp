@@ -126,6 +126,17 @@ namespace HintDotSdk.Core
                 json["session"] = session;
             }
 
+            if (state.Levels.Count > 0)
+            {
+                var levels = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, LevelCount> level in state.Levels)
+                {
+                    levels[level.Key] = new[] { level.Value.Starts, level.Value.Passes };
+                }
+
+                json["levels"] = levels;
+            }
+
             return JsonWriter.Write(json);
         }
 
@@ -164,7 +175,37 @@ namespace HintDotSdk.Core
                 }
             }
 
+            state.Levels = Levels(json);
             return state;
+        }
+
+        /*
+         * The level counts as saved: each a pair of whole numbers no lower than zero, at most
+         * HintDotClient.MaxCountedLevels of them. A pair that is not is left out.
+         */
+        private static Dictionary<string, LevelCount> Levels(Dictionary<string, object> json)
+        {
+            var levels = new Dictionary<string, LevelCount>();
+            if (!json.TryGetValue("levels", out object value) || !(value is Dictionary<string, object> saved))
+            {
+                return levels;
+            }
+
+            foreach (KeyValuePair<string, object> level in saved)
+            {
+                if (levels.Count >= HintDotClient.MaxCountedLevels)
+                {
+                    break;
+                }
+
+                if (level.Value is List<object> pair && pair.Count == 2 && pair[0] is long starts && starts >= 0
+                    && pair[1] is long passes && passes >= 0)
+                {
+                    levels[level.Key] = new LevelCount { Starts = starts, Passes = passes };
+                }
+            }
+
+            return levels;
         }
 
         private static HintDotConsent Consent(string text)

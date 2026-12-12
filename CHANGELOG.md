@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Level counts:** `level_start`, `level_complete` and `level_fail` carry `attempt`, the start's number among the
+  install's starts of the level, and `passes`, the install's completes of the level before it. The counts are kept
+  in `state.json` across launches, also in anonymous mode, and go with a "no" or an opt-out. Up to 1000 levels
+  are counted (`HintDotClient.MaxCountedLevels`). Only a `level_complete` right after a `level_start` of its level
+  in the same session counts as a pass. A `level_complete` or `level_fail` without one is sent with a warning.
 - **Frame rate:** `HintDotClient.Frame()`, called once per rendered frame, counts the frames of each second
   of play. `session_end` carries the session's median FPS, its 5th percentile, the seconds measured and the
   slow ones (fewer than 27 frames). A second some part of which the game was unfocused, paused or loading is

@@ -62,6 +62,24 @@ namespace HintDotSdk.Core
         /// <summary>The recommended event for failing a level, with <c>level</c> and optional <c>reason</c>.</summary>
         public const string LevelFailEvent = "level_fail";
 
+        /// <summary>
+        /// The property the SDK adds to each level event: the start's number among the install's starts of the
+        /// level, from 1. An outcome carries its start's number, 0 before any start.
+        /// </summary>
+        public const string AttemptProp = "attempt";
+
+        /// <summary>
+        /// The property the SDK adds to each level event: the install's completes of the level before it. Above 0
+        /// on a start is a replay of a level already passed.
+        /// </summary>
+        public const string PassesProp = "passes";
+
+        /// <summary>
+        /// The most distinct levels the SDK counts. A level event of a further level is sent without
+        /// <see cref="AttemptProp"/> and <see cref="PassesProp"/>, with one warning.
+        /// </summary>
+        public const int MaxCountedLevels = 1000;
+
         /// <summary>The name of the SDK's keep-alive event.</summary>
         public const string HeartbeatEvent = "heartbeat";
 
@@ -98,6 +116,10 @@ namespace HintDotSdk.Core
 
         private QueueWriter writer;
         private bool heldFullWarned;
+        private bool levelsFullWarned;
+
+        /* The level of the session's open start, null when its last level event was an outcome or none was sent. */
+        private string openLevel;
         private HangWatch hangs;
         private bool stallRecorded;
         private SdkState state = new SdkState();
@@ -227,7 +249,9 @@ namespace HintDotSdk.Core
         /// while the SDK holds it unfocused or paused marks it active again (a <c>heartbeat</c> with
         /// <c>focused: true</c>): the game is being played, whatever focus the engine last reported.
         /// The level events (<see cref="LevelStartEvent"/>, <see cref="LevelCompleteEvent"/>,
-        /// <see cref="LevelFailEvent"/>) are sent with the next <see cref="Tick"/>, the others at the send interval.
+        /// <see cref="LevelFailEvent"/>) are sent with the next <see cref="Tick"/>, the others at the send interval,
+        /// and carry the install's counts of their <c>level</c> (<see cref="AttemptProp"/>, <see cref="PassesProp"/>)
+        /// in place of any the game gave.
         /// </summary>
         /// <param name="name">the event name</param>
         /// <param name="props">custom properties, may be <c>null</c>. Copied, so the caller may reuse it</param>
@@ -254,13 +278,110 @@ namespace HintDotSdk.Core
 
                 DateTime now = host.Clock.UtcNow;
                 Wake(now);
+                bool level = name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent;
+                if (level)
+                {
+                    bool closes = CloseLevel(name, clean);
+                    CountLevel(name, clean, closes);
+                }
+
                 TrackLocked(name, clean, now);
                 /* A funnel step: a player who quits before the interval and never returns would lose it. */
-                if (name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent)
+                if (level)
                 {
                     dispatcher.Flush();
                 }
             }
+        }
+
+        /* The level a level event names, as text. Empty without one, as the server reads a missing property. */
+        private static string LevelKey(Dictionary<string, object> props)
+        {
+            return props.TryGetValue("level", out object raw) && raw != null
+                ? raw as string ?? Convert.ToString(raw, CultureInfo.InvariantCulture)
+                : "";
+        }
+
+        /*
+         * Whether an outcome closes an open start, by the server's rule: the session's previous level event is a start
+         * of the same level. An outcome that does not is warned about, since the server counts no win or fail for it.
+         * A start opens its level. The open start lives in memory and goes with the session.
+         */
+        private bool CloseLevel(string name, Dictionary<string, object> props)
+        {
+            string key = LevelKey(props);
+            if (name == LevelStartEvent)
+            {
+                openLevel = key;
+                return false;
+            }
+
+            bool closes = openLevel == key;
+            openLevel = null;
+            if (!closes)
+            {
+                log.Warn("Event '" + name + "' of level '" + key + "' has no open '" + LevelStartEvent
+                         + "' of that level in this session: the server counts no outcome for it.");
+            }
+
+            return closes;
+        }
+
+        /*
+         * Adds the install's counts of the event's level to it, so the server reads replays and the attempts
+         * to a first pass off each event instead of the player's whole history. Saved at once: a kill would
+         * otherwise number the next start again. A complete raises the passes only when it closes an open start
+         * (closes), since the server counts no win otherwise. Skipped without a level, without room under the
+         * property cap, and for a level past MaxCountedLevels.
+         */
+        private void CountLevel(string name, Dictionary<string, object> props, bool closes)
+        {
+            if (!props.TryGetValue("level", out object raw) || raw == null)
+            {
+                return;
+            }
+
+            int room = EventRules.MaxProps - props.Count + (props.ContainsKey(AttemptProp) ? 1 : 0)
+                       + (props.ContainsKey(PassesProp) ? 1 : 0);
+            if (room < 2)
+            {
+                log.Warn("Event '" + name + "' has no room for the SDK's '" + AttemptProp + "' and '" + PassesProp
+                         + "': it is sent without them.");
+                return;
+            }
+
+            string key = LevelKey(props);
+            if (!state.Levels.TryGetValue(key, out LevelCount count))
+            {
+                if (state.Levels.Count >= MaxCountedLevels)
+                {
+                    if (!levelsFullWarned)
+                    {
+                        log.Warn(MaxCountedLevels + " levels are counted: events of further levels are sent without '"
+                                 + AttemptProp + "' and '" + PassesProp + "'.");
+                        levelsFullWarned = true;
+                    }
+
+                    return;
+                }
+
+                count = new LevelCount();
+                state.Levels[key] = count;
+            }
+
+            if (name == LevelStartEvent)
+            {
+                count.Starts++;
+            }
+
+            props[AttemptProp] = count.Starts;
+            props[PassesProp] = count.Passes;
+            if (name == LevelCompleteEvent && closes)
+            {
+                count.Passes++;
+            }
+
+            Save();
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -905,6 +1026,7 @@ namespace HintDotSdk.Core
         private void StartSession(DateTime now)
         {
             tracker.Begin(UuidV7.New(now), now);
+            openLevel = null;
             errors.Reset();
             warnings.Reset();
             logs.Reset();

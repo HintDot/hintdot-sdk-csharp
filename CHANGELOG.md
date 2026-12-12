@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.4
+
+Changes since rc.3:
 
 - **Level counts:** `level_start`, `level_complete` and `level_fail` carry `attempt`, the start's number among the
   install's starts of the level, and `passes`, the install's completes of the level before it. The counts are kept

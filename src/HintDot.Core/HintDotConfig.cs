@@ -20,6 +20,43 @@ namespace HintDotSdk.Core
         Anonymous,
     }
 
+    /// <summary>
+    /// What the client reports of the game's faults and log. Each level sends what the ones before it send.
+    /// </summary>
+    public enum HintDotReportLevel
+    {
+        /// <summary>Nothing: no exception and no log line.</summary>
+        None,
+
+        /// <summary>Unhandled exceptions only, no log lines.</summary>
+        Exceptions,
+
+        /// <summary>Adds logged errors and failed assertions, as <c>error</c> events.</summary>
+        Errors,
+
+        /// <summary>Adds warnings, as <c>warning</c> events.</summary>
+        Warnings,
+
+        /// <summary>Adds every other log line, as <c>log</c> events.</summary>
+        Logs,
+    }
+
+    /// <summary>The kind of a line of the game's log, as the engine names it.</summary>
+    public enum HintDotLogType
+    {
+        /// <summary>A logged error: an <c>error</c> event of type <c>LogError</c>.</summary>
+        Error,
+
+        /// <summary>A failed assertion: an <c>error</c> event of type <c>LogAssert</c>.</summary>
+        Assert,
+
+        /// <summary>A warning: a <c>warning</c> event.</summary>
+        Warning,
+
+        /// <summary>Any other line: a <c>log</c> event.</summary>
+        Log,
+    }
+
     /// <summary>What the developer configures and what the game reports about itself.</summary>
     public sealed class HintDotConfig
     {
@@ -56,14 +93,25 @@ namespace HintDotSdk.Core
         /// <summary>True in the Editor and development builds: hidden in reports, sent every 2 seconds.</summary>
         public bool Debug;
 
-        /// <summary>Whether unhandled exceptions become <c>error</c> events.</summary>
-        public bool ReportErrors = true;
+        /// <summary>
+        /// What <see cref="HintDotClient.ReportError"/> and <see cref="HintDotClient.ReportLog"/> send.
+        /// <see cref="HintDotReportLevel.None"/> sends nothing, <see cref="HintDotReportLevel.Exceptions"/> only
+        /// exceptions. Default <see cref="HintDotReportLevel.Warnings"/>: exceptions, errors, failed assertions and
+        /// warnings, no other lines.
+        /// </summary>
+        public HintDotReportLevel ReportLevel = HintDotReportLevel.Warnings;
 
         /// <summary>
         /// True to tell <see cref="ILog.Info"/> about every event queued, held or dropped and every send's
         /// outcome, in any build. Off by default: warnings only.
         /// </summary>
         public bool VerboseLog;
+
+        /// <summary>
+        /// Whether <see cref="HintDotClient.Frame"/> counts frames, so <c>session_end</c> carries the session's
+        /// frame rate. On by default: one counter per frame on the main thread.
+        /// </summary>
+        public bool CollectFps = true;
     }
 
     /// <summary>

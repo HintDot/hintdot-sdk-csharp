@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace HintDotSdk.Core
 {
@@ -38,6 +39,15 @@ namespace HintDotSdk.Core
         /// device time UTC. <c>null</c> otherwise.
         /// </summary>
         public DateTime? StalledSince;
+
+        /// <summary>
+        /// The seconds of play by frames counted in each (<see cref="FrameStats.Histogram"/>), so a recovered
+        /// session sends its frame rate. <c>null</c> when none were counted.
+        /// </summary>
+        public long[] FrameSeconds;
+
+        /// <summary>The game's quality level as last handed in (<see cref="HintDotClient.SetQuality"/>). <c>null</c> when none was.</summary>
+        public string Quality;
     }
 
     /// <summary>What the SDK keeps between launches in <c>state.json</c>.</summary>
@@ -79,5 +89,22 @@ namespace HintDotSdk.Core
 
         /// <summary>The open session, or <c>null</c> when the last one ended properly.</summary>
         public SessionSnapshot Session;
+
+        /// <summary>
+        /// The install's counts per level, by the <c>level</c> property as text: what <c>attempt</c> and
+        /// <c>passes</c> on the level events are made of. At most <see cref="HintDotClient.MaxCountedLevels"/>.
+        /// Never <c>null</c>.
+        /// </summary>
+        public Dictionary<string, LevelCount> Levels = new Dictionary<string, LevelCount>();
+    }
+
+    /// <summary>One level's counts on this install.</summary>
+    public sealed class LevelCount
+    {
+        /// <summary>The <c>level_start</c> events sent for the level.</summary>
+        public long Starts;
+
+        /// <summary>The <c>level_complete</c> events sent for the level.</summary>
+        public long Passes;
     }
 }

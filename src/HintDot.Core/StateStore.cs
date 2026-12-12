@@ -113,7 +113,28 @@ namespace HintDotSdk.Core
                     session["stalled_since"] = HintDotEvent.Iso(state.Session.StalledSince.Value);
                 }
 
+                if (state.Session.FrameSeconds != null)
+                {
+                    session["frame_seconds"] = state.Session.FrameSeconds;
+                }
+
+                if (state.Session.Quality != null)
+                {
+                    session["quality"] = state.Session.Quality;
+                }
+
                 json["session"] = session;
+            }
+
+            if (state.Levels.Count > 0)
+            {
+                var levels = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, LevelCount> level in state.Levels)
+                {
+                    levels[level.Key] = new[] { level.Value.Starts, level.Value.Passes };
+                }
+
+                json["levels"] = levels;
             }
 
             return JsonWriter.Write(json);
@@ -148,11 +169,43 @@ namespace HintDotSdk.Core
                         EngagedMs = Number(session, "engaged_ms"),
                         NextSeq = Number(session, "next_seq"),
                         StalledSince = Time(Text(session, "stalled_since")),
+                        FrameSeconds = Counts(session, "frame_seconds"),
+                        Quality = Text(session, "quality"),
                     };
                 }
             }
 
+            state.Levels = Levels(json);
             return state;
+        }
+
+        /*
+         * The level counts as saved: each a pair of whole numbers no lower than zero, at most
+         * HintDotClient.MaxCountedLevels of them. A pair that is not is left out.
+         */
+        private static Dictionary<string, LevelCount> Levels(Dictionary<string, object> json)
+        {
+            var levels = new Dictionary<string, LevelCount>();
+            if (!json.TryGetValue("levels", out object value) || !(value is Dictionary<string, object> saved))
+            {
+                return levels;
+            }
+
+            foreach (KeyValuePair<string, object> level in saved)
+            {
+                if (levels.Count >= HintDotClient.MaxCountedLevels)
+                {
+                    break;
+                }
+
+                if (level.Value is List<object> pair && pair.Count == 2 && pair[0] is long starts && starts >= 0
+                    && pair[1] is long passes && passes >= 0)
+                {
+                    levels[level.Key] = new LevelCount { Starts = starts, Passes = passes };
+                }
+            }
+
+            return levels;
         }
 
         private static HintDotConsent Consent(string text)
@@ -176,6 +229,29 @@ namespace HintDotSdk.Core
         private static long Number(Dictionary<string, object> json, string key)
         {
             return json.TryGetValue(key, out object value) && value is long number ? number : 0;
+        }
+
+        /* A histogram as saved: whole numbers no lower than zero, at most FrameStats.MaxFps + 1. Null otherwise. */
+        private static long[] Counts(Dictionary<string, object> json, string key)
+        {
+            if (!json.TryGetValue(key, out object value) || !(value is List<object> items)
+                || items.Count == 0 || items.Count > FrameStats.MaxFps + 1)
+            {
+                return null;
+            }
+
+            var counts = new long[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!(items[i] is long count) || count < 0)
+                {
+                    return null;
+                }
+
+                counts[i] = count;
+            }
+
+            return counts;
         }
 
         private static DateTime? Time(string text)

@@ -34,6 +34,21 @@ namespace HintDotSdk.Core
             return seen.Add(key);
         }
 
+        /// <summary>
+        /// True the first time this type and masked message occur in the session, while under the cap. A
+        /// logged line is keyed by its message, not its frame: one method often logs several different lines.
+        /// Null arguments count as empty.
+        /// </summary>
+        public bool AdmitLogged(string type, string message)
+        {
+            if (seen.Count >= MaxPerSession)
+            {
+                return false;
+            }
+
+            return seen.Add((type ?? string.Empty) + "\nmessage\n" + ErrorKey.Message(message));
+        }
+
         /// <summary>Starts counting afresh: a new session began.</summary>
         public void Reset()
         {

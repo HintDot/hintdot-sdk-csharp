@@ -17,6 +17,7 @@ namespace HintDotSdk.Core
     /// <para>
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
+    /// <see cref="Frame"/> once per rendered frame counts the frame rate.
     /// <see cref="Track"/> and <see cref="ReportError"/> may be called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
     /// </para>
@@ -61,6 +62,24 @@ namespace HintDotSdk.Core
         /// <summary>The recommended event for failing a level, with <c>level</c> and optional <c>reason</c>.</summary>
         public const string LevelFailEvent = "level_fail";
 
+        /// <summary>
+        /// The property the SDK adds to each level event: the start's number among the install's starts of the
+        /// level, from 1. An outcome carries its start's number, 0 before any start.
+        /// </summary>
+        public const string AttemptProp = "attempt";
+
+        /// <summary>
+        /// The property the SDK adds to each level event: the install's completes of the level before it. Above 0
+        /// on a start is a replay of a level already passed.
+        /// </summary>
+        public const string PassesProp = "passes";
+
+        /// <summary>
+        /// The most distinct levels the SDK counts. A level event of a further level is sent without
+        /// <see cref="AttemptProp"/> and <see cref="PassesProp"/>, with one warning.
+        /// </summary>
+        public const int MaxCountedLevels = 1000;
+
         /// <summary>The name of the SDK's keep-alive event.</summary>
         public const string HeartbeatEvent = "heartbeat";
 
@@ -87,11 +106,20 @@ namespace HintDotSdk.Core
         private readonly Dispatcher dispatcher;
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
+
+        /* Warnings and other log lines have caps of their own, so they never crowd out the errors. */
+        private readonly ErrorFilter warnings = new ErrorFilter();
+        private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
         private readonly List<HintDotEvent> held = new List<HintDotEvent>();
+        private readonly FrameStats frameStats = new FrameStats();
 
         private QueueWriter writer;
         private bool heldFullWarned;
+        private bool levelsFullWarned;
+
+        /* The level of the session's open start, null when its last level event was an outcome or none was sent. */
+        private string openLevel;
         private HangWatch hangs;
         private bool stallRecorded;
         private SdkState state = new SdkState();
@@ -99,6 +127,8 @@ namespace HintDotSdk.Core
         private bool closed;
         private DateTime lastSave;
         private DateTime lastEmit;
+        private bool loading;
+        private string quality;
 
         /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
         public HintDotClient(HintDotConfig config, HintDotHost host)
@@ -219,7 +249,9 @@ namespace HintDotSdk.Core
         /// while the SDK holds it unfocused or paused marks it active again (a <c>heartbeat</c> with
         /// <c>focused: true</c>): the game is being played, whatever focus the engine last reported.
         /// The level events (<see cref="LevelStartEvent"/>, <see cref="LevelCompleteEvent"/>,
-        /// <see cref="LevelFailEvent"/>) are sent with the next <see cref="Tick"/>, the others at the send interval.
+        /// <see cref="LevelFailEvent"/>) are sent with the next <see cref="Tick"/>, the others at the send interval,
+        /// and carry the install's counts of their <c>level</c> (<see cref="AttemptProp"/>, <see cref="PassesProp"/>)
+        /// in place of any the game gave.
         /// </summary>
         /// <param name="name">the event name</param>
         /// <param name="props">custom properties, may be <c>null</c>. Copied, so the caller may reuse it</param>
@@ -246,13 +278,110 @@ namespace HintDotSdk.Core
 
                 DateTime now = host.Clock.UtcNow;
                 Wake(now);
+                bool level = name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent;
+                if (level)
+                {
+                    bool closes = CloseLevel(name, clean);
+                    CountLevel(name, clean, closes);
+                }
+
                 TrackLocked(name, clean, now);
                 /* A funnel step: a player who quits before the interval and never returns would lose it. */
-                if (name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent)
+                if (level)
                 {
                     dispatcher.Flush();
                 }
             }
+        }
+
+        /* The level a level event names, as text. Empty without one, as the server reads a missing property. */
+        private static string LevelKey(Dictionary<string, object> props)
+        {
+            return props.TryGetValue("level", out object raw) && raw != null
+                ? raw as string ?? Convert.ToString(raw, CultureInfo.InvariantCulture)
+                : "";
+        }
+
+        /*
+         * Whether an outcome closes an open start, by the server's rule: the session's previous level event is a start
+         * of the same level. An outcome that does not is warned about, since the server counts no win or fail for it.
+         * A start opens its level. The open start lives in memory and goes with the session.
+         */
+        private bool CloseLevel(string name, Dictionary<string, object> props)
+        {
+            string key = LevelKey(props);
+            if (name == LevelStartEvent)
+            {
+                openLevel = key;
+                return false;
+            }
+
+            bool closes = openLevel == key;
+            openLevel = null;
+            if (!closes)
+            {
+                log.Warn("Event '" + name + "' of level '" + key + "' has no open '" + LevelStartEvent
+                         + "' of that level in this session: the server counts no outcome for it.");
+            }
+
+            return closes;
+        }
+
+        /*
+         * Adds the install's counts of the event's level to it, so the server reads replays and the attempts
+         * to a first pass off each event instead of the player's whole history. Saved at once: a kill would
+         * otherwise number the next start again. A complete raises the passes only when it closes an open start
+         * (closes), since the server counts no win otherwise. Skipped without a level, without room under the
+         * property cap, and for a level past MaxCountedLevels.
+         */
+        private void CountLevel(string name, Dictionary<string, object> props, bool closes)
+        {
+            if (!props.TryGetValue("level", out object raw) || raw == null)
+            {
+                return;
+            }
+
+            int room = EventRules.MaxProps - props.Count + (props.ContainsKey(AttemptProp) ? 1 : 0)
+                       + (props.ContainsKey(PassesProp) ? 1 : 0);
+            if (room < 2)
+            {
+                log.Warn("Event '" + name + "' has no room for the SDK's '" + AttemptProp + "' and '" + PassesProp
+                         + "': it is sent without them.");
+                return;
+            }
+
+            string key = LevelKey(props);
+            if (!state.Levels.TryGetValue(key, out LevelCount count))
+            {
+                if (state.Levels.Count >= MaxCountedLevels)
+                {
+                    if (!levelsFullWarned)
+                    {
+                        log.Warn(MaxCountedLevels + " levels are counted: events of further levels are sent without '"
+                                 + AttemptProp + "' and '" + PassesProp + "'.");
+                        levelsFullWarned = true;
+                    }
+
+                    return;
+                }
+
+                count = new LevelCount();
+                state.Levels[key] = count;
+            }
+
+            if (name == LevelStartEvent)
+            {
+                count.Starts++;
+            }
+
+            props[AttemptProp] = count.Starts;
+            props[PassesProp] = count.Passes;
+            if (name == LevelCompleteEvent && closes)
+            {
+                count.Passes++;
+            }
+
+            Save();
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -282,34 +411,91 @@ namespace HintDotSdk.Core
         /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones. The type and message
         /// are cut to <see cref="EventRules.MaxValueLength"/> characters, the stack (sent in its own
         /// field, not as a property) to <see cref="EventRules.MaxStackLength"/>. Ignored when
-        /// <see cref="HintDotConfig.ReportErrors"/> is off.
+        /// <see cref="HintDotConfig.ReportLevel"/> is <see cref="HintDotReportLevel.None"/>.
         /// </summary>
         public void ReportError(string type, string message, string stack)
         {
             lock (gate)
             {
-                if (!config.ReportErrors || !Open() || !Collecting)
+                if (config.ReportLevel < HintDotReportLevel.Exceptions || !Open() || !Collecting)
                 {
                     return;
                 }
 
-                DateTime now = host.Clock.UtcNow;
-                EnsureSession(now);
-                /* The frames come from the stack as sent, so the reader sees the frames the group is keyed by. */
-                string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
-                List<StackFrame> frames = StackParser.Parse(sent);
-                string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
-                if (!errors.Admit(type, cutMessage, frames))
-                {
-                    return;
-                }
-
-                TrackLocked("error", new Dictionary<string, object>
-                {
-                    ["message"] = cutMessage,
-                    ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
-                }, now, sent, frames);
+                QueueFault("error", type, message, stack, errors, false);
             }
+        }
+
+        /// <summary>
+        /// Queues a line of the game's log when <see cref="HintDotConfig.ReportLevel"/> takes its kind: an
+        /// error or a failed assertion as an <c>error</c> event (type <c>LogError</c> or <c>LogAssert</c>), a warning
+        /// as a <c>warning</c> event, any other line as a <c>log</c> event, each with its stack parsed into
+        /// <c>frames</c>. Once per type and masked message per session (<see cref="ErrorFilter.AdmitLogged"/>):
+        /// a line logged every frame is sent once. Logged errors share the cap of
+        /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones with exceptions, warnings and other lines have
+        /// one each. Cut as <see cref="ReportError"/> cuts.
+        /// </summary>
+        public void ReportLog(HintDotLogType type, string message, string stack)
+        {
+            lock (gate)
+            {
+                if (config.ReportLevel < LevelOf(type) || !Open() || !Collecting)
+                {
+                    return;
+                }
+
+                switch (type)
+                {
+                    case HintDotLogType.Error:
+                        QueueFault("error", "LogError", message, stack, errors, true);
+                        break;
+                    case HintDotLogType.Assert:
+                        QueueFault("error", "LogAssert", message, stack, errors, true);
+                        break;
+                    case HintDotLogType.Warning:
+                        QueueFault("warning", "Warning", message, stack, warnings, true);
+                        break;
+                    default:
+                        QueueFault("log", "Log", message, stack, logs, true);
+                        break;
+                }
+            }
+        }
+
+        /* The lowest report level that sends a log line of this kind. */
+        private static HintDotReportLevel LevelOf(HintDotLogType type)
+        {
+            switch (type)
+            {
+                case HintDotLogType.Error:
+                case HintDotLogType.Assert:
+                    return HintDotReportLevel.Errors;
+                case HintDotLogType.Warning:
+                    return HintDotReportLevel.Warnings;
+                default:
+                    return HintDotReportLevel.Logs;
+            }
+        }
+
+        /* Queues an exception or a log line once its filter admits it. Called under the lock, collecting. */
+        private void QueueFault(string name, string type, string message, string stack, ErrorFilter filter, bool logged)
+        {
+            DateTime now = host.Clock.UtcNow;
+            EnsureSession(now);
+            /* The frames come from the stack as sent, so the reader sees the frames the group is keyed by. */
+            string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
+            List<StackFrame> frames = StackParser.Parse(sent);
+            string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
+            if (!(logged ? filter.AdmitLogged(type, cutMessage) : filter.Admit(type, cutMessage, frames)))
+            {
+                return;
+            }
+
+            TrackLocked(name, new Dictionary<string, object>
+            {
+                ["message"] = cutMessage,
+                ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
+            }, now, sent, frames);
         }
 
         /// <summary>
@@ -487,6 +673,59 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
+        /// Counts one rendered frame of the open session. Call it once per frame from the main thread, before
+        /// <see cref="Tick"/>. Does nothing when <see cref="HintDotConfig.CollectFps"/> is off. A frame while the game
+        /// is unfocused, paused or loading (<see cref="SetLoading"/>) leaves its second out.
+        /// </summary>
+        public void Frame()
+        {
+            if (!config.CollectFps)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                if (!Open() || !Collecting || tracker.Current == null)
+                {
+                    return;
+                }
+
+                frameStats.Frame(host.Clock.UtcNow, tracker.Active && !loading);
+            }
+        }
+
+        /// <summary>
+        /// Marks a load the game blocks on, such as a scene load: <c>true</c> before it, <c>false</c> after it.
+        /// The seconds with any loading in them are left out of the frame rate. Optional: a game that never calls
+        /// it is measured whole.
+        /// </summary>
+        public void SetLoading(bool isLoading)
+        {
+            lock (gate)
+            {
+                if (loading != isLoading)
+                {
+                    loading = isLoading;
+                    frameStats.Spoil();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The game's quality level by name (<c>QualitySettings.names</c>), sent on <c>session_end</c> beside the
+        /// frame rate, so it can be told apart by quality. The last one handed in before the end is sent. Cut to the
+        /// server's value length. <c>null</c> or empty sends none.
+        /// </summary>
+        public void SetQuality(string name)
+        {
+            lock (gate)
+            {
+                quality = string.IsNullOrEmpty(name) ? null : EventRules.Cut(name, EventRules.MaxValueLength);
+            }
+        }
+
+        /// <summary>
         /// Unity's <c>OnApplicationFocus</c>. Losing focus queues a <c>heartbeat</c> with
         /// <c>focused: false</c> (the player stepped away, the game did not stop), saves the session
         /// and sends at once. Regaining it after 30 minutes ends the old session and starts a new one.
@@ -582,6 +821,7 @@ namespace HintDotSdk.Core
                 DateTime now = host.Clock.UtcNow;
                 bool wasActive = tracker.Active;
                 DateTime? quietSince = change(now);
+                frameStats.Spoil();
                 hangs?.Beat(now, tracker.Active);
                 if (quietSince.HasValue)
                 {
@@ -725,7 +965,7 @@ namespace HintDotSdk.Core
 
             try
             {
-                SessionSnapshot open = tracker.Current;
+                SessionSnapshot open = Snapshot();
                 if (!Open() || !Collecting || open == null)
                 {
                     return true;
@@ -786,7 +1026,11 @@ namespace HintDotSdk.Core
         private void StartSession(DateTime now)
         {
             tracker.Begin(UuidV7.New(now), now);
+            openLevel = null;
             errors.Reset();
+            warnings.Reset();
+            logs.Reset();
+            frameStats.Reset();
             var device = new Dictionary<string, object>();
             try
             {
@@ -827,6 +1071,7 @@ namespace HintDotSdk.Core
                 return;
             }
 
+            AddFrames(ended);
             Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);
             state.Session = null;
             Save();
@@ -834,9 +1079,27 @@ namespace HintDotSdk.Core
 
         private void SaveSession(DateTime now)
         {
-            state.Session = tracker.Current;
+            state.Session = Snapshot();
             Save();
             lastSave = now;
+        }
+
+        /* The open session as it is saved: with the frames counted so far and the quality level. Null when none is open. */
+        private SessionSnapshot Snapshot()
+        {
+            SessionSnapshot open = tracker.Current;
+            if (open != null)
+            {
+                AddFrames(open);
+            }
+
+            return open;
+        }
+
+        private void AddFrames(SessionSnapshot session)
+        {
+            session.FrameSeconds = config.CollectFps ? frameStats.Histogram() : null;
+            session.Quality = quality;
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
@@ -923,17 +1186,25 @@ namespace HintDotSdk.Core
 
         /*
          * duration_ms is the span from session_start to session_end, the number a reader checks against the
-         * two timestamps. engaged_ms is the part of it the game was focused and not paused.
+         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate and
+         * quality level are the session's as last counted or saved.
          */
         private static Dictionary<string, object> SessionEndProps(SessionSnapshot ended, DateTime at, string reason)
         {
             long duration = Math.Max(0L, (long)(at - ended.StartedAt).TotalMilliseconds);
-            return new Dictionary<string, object>
+            var props = new Dictionary<string, object>
             {
                 ["duration_ms"] = duration,
                 ["engaged_ms"] = Math.Min(ended.EngagedMs, duration),
                 ["reason"] = reason,
             };
+            FrameStats.AddProps(ended.FrameSeconds, props);
+            if (ended.Quality != null)
+            {
+                props["quality"] = ended.Quality;
+            }
+
+            return props;
         }
 
         private static string KeyHash(string apiKey)

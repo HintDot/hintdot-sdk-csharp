@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.0-rc.4
+
+Changes since rc.3:
+
+- **Level counts:** `level_start`, `level_complete` and `level_fail` carry `attempt`, the start's number among the
+  install's starts of the level, and `passes`, the install's completes of the level before it. The counts are kept
+  in `state.json` across launches, also in anonymous mode, and go with a "no" or an opt-out. Up to 1000 levels
+  are counted (`HintDotClient.MaxCountedLevels`). Only a `level_complete` right after a `level_start` of its level
+  in the same session counts as a pass. A `level_complete` or `level_fail` without one is sent with a warning.
+- **Frame rate:** `HintDotClient.Frame()`, called once per rendered frame, counts the frames of each second
+  of play. `session_end` carries the session's median FPS, its 5th percentile, the seconds measured and the
+  slow ones (fewer than 27 frames). A second some part of which the game was unfocused, paused or loading is
+  left out. A crashed or killed session sends what it counted by its last save. `HintDotConfig.CollectFps`
+  turns it off.
+- **`HintDotClient.SetLoading(bool)`** marks a load the game blocks on, so its seconds are left out.
+- **`HintDotClient.SetQuality(string)`:** the game's quality level, sent on `session_end`.
+- **Log lines:** `HintDotClient.ReportLog(HintDotLogType, message, stack)` sends a line of the game's log: an
+  error or a failed assertion as an `error` event (type `LogError` or `LogAssert`), a warning as a `warning` event,
+  any other line as a `log` event. `HintDotConfig.ReportLevel` picks what is sent: `None`, `Exceptions`, `Errors`,
+  `Warnings` (the default) or `Logs`. Each distinct line is sent once per session, told apart by its message. Warnings
+  and other lines have a cap of 50 each, so they never crowd out the errors.
+- **Breaking: `HintDotConfig.ReportErrors` is gone.** `ReportLevel = HintDotReportLevel.None` sends no error,
+  `Exceptions` only unhandled exceptions, as `ReportErrors` did.
+- **Fix: engaged time was about 3% short at 60 FPS**, more at higher frame rates. Each `Tick` dropped the
+  fraction of a millisecond since the last one. It is now carried to the next.
+
 ## 0.1.0-rc.3
 
 Changes since rc.2:

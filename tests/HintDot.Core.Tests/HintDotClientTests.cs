@@ -29,8 +29,9 @@ namespace HintDotSdk.Core.Tests
             temp.Dispose();
         }
 
-        private HintDotClient Client(HintDotMode mode, string version = "1.0.0", bool errors = true, Func<bool> isOnline = null,
-            string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false)
+        private HintDotClient Client(HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null,
+            string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
+            bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -44,8 +45,9 @@ namespace HintDotSdk.Core.Tests
                     Sdk = "unity/0.1.0",
                     Engine = "unity",
                     EngineVersion = "6000.6.8f1",
-                    ReportErrors = errors,
+                    ReportLevel = level,
                     VerboseLog = verbose,
+                    CollectFps = collectFps,
                 },
                 new HintDotHost
                 {
@@ -484,6 +486,25 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Props(end)["engaged_ms"], Is.EqualTo((long)TimeSpan.FromMinutes(13).TotalMilliseconds));
         }
 
+        /* Scenario S9: a game ticks every frame, 16.67 ms apart at 60 FPS. */
+        [Test]
+        public void EngagedTimeKeepsTheFractionsOfAMillisecondBetweenFrames()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int frame = 0; frame < 60; frame++)
+            {
+                clock.Advance(TimeSpan.FromTicks(166667));
+                client.Tick();
+            }
+
+            client.Quit();
+
+            Dictionary<string, object> end = Queued(client).Last();
+            Assert.That(Props(end)["duration_ms"], Is.EqualTo(1000L));
+            Assert.That(Props(end)["engaged_ms"], Is.EqualTo(1000L));
+        }
+
         [Test]
         public void AGameEventWhileUnfocusedMarksTheGameActiveAgain()
         {
@@ -868,11 +889,85 @@ namespace HintDotSdk.Core.Tests
         [Test]
         public void ErrorsCanBeSwitchedOff()
         {
-            HintDotClient client = Client(HintDotMode.Anonymous, errors: false);
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.None);
             client.Start();
             client.ReportError("Exception", "boom", "");
+            client.ReportLog(HintDotLogType.Warning, "careful", "");
 
-            Assert.That(Names(Queued(client)), Does.Not.Contain("error"));
+            Assert.That(Names(Queued(client)), Has.None.AnyOf("error", "warning", "log"));
+        }
+
+        /* Scenario E8: each level sends what the ones before it send, exceptions from Exceptions up. */
+        [TestCase(HintDotReportLevel.Exceptions, new string[0])]
+        [TestCase(HintDotReportLevel.Errors, new[] { "error:LogError", "error:LogAssert" })]
+        [TestCase(HintDotReportLevel.Warnings, new[] { "error:LogError", "error:LogAssert", "warning:Warning" })]
+        [TestCase(HintDotReportLevel.Logs, new[] { "error:LogError", "error:LogAssert", "warning:Warning", "log:Log" })]
+        public void TheReportLevelPicksTheLogLinesSent(HintDotReportLevel level, string[] expected)
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: level);
+            client.Start();
+            client.ReportLog(HintDotLogType.Error, "Item missing from the catalog", "Game.Save.Load ()");
+            client.ReportLog(HintDotLogType.Assert, "Assertion failed", "");
+            client.ReportLog(HintDotLogType.Warning, "BoxCollider does not support negative scale or size.", "");
+            client.ReportLog(HintDotLogType.Log, "Level 3 loaded", "");
+            client.ReportError("NullReferenceException", "Object reference not set", "");
+
+            List<string> sent = Queued(client)
+                .Where(e => new[] { "error", "warning", "log" }.Contains((string)e["name"]))
+                .Select(e => e["name"] + ":" + Props(e)["type"]).ToList();
+            Assert.That(sent, Is.EqualTo(expected.Concat(new[] { "error:NullReferenceException" })));
+        }
+
+        /* Scenario E9: a logged line is told apart by its masked message, not its frame. */
+        [Test]
+        public void ALogLineIsToldApartByItsMessageNotItsFrame()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.Logs);
+            client.Start();
+            string update = "UnityEngine.Debug:LogWarning (object)\nGame.Player:Update () (at Assets/Player.cs:40)";
+            for (int frame = 0; frame < 60; frame++)
+            {
+                client.ReportLog(HintDotLogType.Warning, "Speed " + frame + " over the limit", update);
+            }
+
+            client.ReportLog(HintDotLogType.Warning, "Jump without ground", update);
+            client.ReportLog(HintDotLogType.Error, "Jump without ground", update);
+
+            List<Dictionary<string, object>> sent = Queued(client)
+                .Where(e => (string)e["name"] == "warning" || (string)e["name"] == "error").ToList();
+            Assert.That(sent.Select(e => e["name"] + ":" + Props(e)["message"]), Is.EqualTo(new[]
+            {
+                "warning:Speed 0 over the limit", "warning:Jump without ground", "error:Jump without ground",
+            }), "a line logged every frame goes once, another line of the same method goes too");
+            Assert.That(sent[0]["stack"], Is.EqualTo(update), "the stack has its own field");
+        }
+
+        /* Scenario E10: warnings and other lines have caps of their own, logged errors share the exceptions'. */
+        [Test]
+        public void WarningsAndLogsHaveCapsOfTheirOwn()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, level: HintDotReportLevel.Logs);
+            client.Start();
+            for (int i = 0; i < 60; i++)
+            {
+                client.ReportLog(HintDotLogType.Warning, "warning " + (char)('a' + i % 26) + (char)('a' + i / 26), "");
+                client.ReportLog(HintDotLogType.Log, "line " + (char)('a' + i % 26) + (char)('a' + i / 26), "");
+            }
+
+            for (int i = 0; i < 40; i++)
+            {
+                client.ReportError("Exception" + i, "boom", "");
+            }
+
+            for (int i = 0; i < 20; i++)
+            {
+                client.ReportLog(HintDotLogType.Error, "error " + (char)('a' + i), "");
+            }
+
+            List<string> names = Names(Queued(client));
+            Assert.That(names.Count(n => n == "warning"), Is.EqualTo(ErrorFilter.MaxPerSession));
+            Assert.That(names.Count(n => n == "log"), Is.EqualTo(ErrorFilter.MaxPerSession));
+            Assert.That(names.Count(n => n == "error"), Is.EqualTo(ErrorFilter.MaxPerSession));
         }
 
         [Test]
@@ -1238,6 +1333,314 @@ namespace HintDotSdk.Core.Tests
             Assert.That(granted.Held, Is.EqualTo(0));
             Assert.That(granted.Queued, Is.EqualTo(3), "the held two and first_launch");
             Assert.That(granted.Sending.LastStatus, Is.Null, "nothing answered yet");
+        }
+        /* Frames at `fps` a second for `seconds` seconds, a tick after each, as the Unity layer calls them. */
+        private void Play(HintDotClient client, int fps, int seconds)
+        {
+            var step = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / fps);
+            for (int i = 0; i < fps * seconds; i++)
+            {
+                client.Frame();
+                client.Tick();
+                clock.Advance(step);
+            }
+        }
+
+        private Dictionary<string, object> EndOf(HintDotClient client)
+        {
+            return Props(Queued(client).Last(e => (string)e["name"] == "session_end"));
+        }
+
+        /* Scenarios F1 and F2: the played seconds reach session_end, the unfocused and the loading ones do not. */
+        [Test]
+        public void SessionEndCarriesTheFrameRateOfActiveSecondsOnly()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Play(client, 50, 5);
+            client.OnFocus(false);
+            Play(client, 20, 3);
+            client.OnFocus(true);
+            client.SetLoading(true);
+            Play(client, 10, 3);
+            client.SetLoading(false);
+            Play(client, 50, 5);
+            client.Quit();
+
+            Dictionary<string, object> end = EndOf(client);
+            Assert.That(end["fps_median"], Is.EqualTo(50L));
+            Assert.That(end["fps_low"], Is.EqualTo(50L), "no unfocused or loading second");
+            Assert.That(end["fps_slow_seconds"], Is.EqualTo(0L));
+            Assert.That((long)end["fps_seconds"], Is.InRange(6L, 9L));
+        }
+
+        /* Scenarios F3 and F5: no measured second, no frame rate, and the quality level all the same. */
+        [Test]
+        public void ASessionWithoutAMeasuredSecondSendsOnlyTheQuality()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.SetQuality("High");
+            client.Start();
+            client.Frame();
+            client.Quit();
+
+            Dictionary<string, object> end = EndOf(client);
+            Assert.That(end.Keys.Where(k => k.StartsWith("fps_")), Is.Empty);
+            Assert.That(end["quality"], Is.EqualTo("High"));
+        }
+
+        /* Scenario F5: the level handed in last is sent. */
+        [Test]
+        public void TheLastQualityLevelIsSent()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.SetQuality("Ultra");
+            Play(client, 50, 2);
+            client.SetQuality("Low");
+            client.Quit();
+
+            Assert.That(EndOf(client)["quality"], Is.EqualTo("Low"));
+        }
+
+        /* Scenario F4: a killed game's session sends the frames and quality saved with it. */
+        [Test]
+        public void ARecoveredSessionSendsTheSavedFrameRateAndQuality()
+        {
+            HintDotClient killed = Client(HintDotMode.Anonymous);
+            killed.SetQuality("Medium");
+            killed.Start();
+            Play(killed, 25, 25);
+
+            /* Saved at 10 s and 20 s. The last 5 seconds are lost with the process. No Quit. */
+            clock.Advance(TimeSpan.FromMinutes(3));
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+
+            Dictionary<string, object> end = Props(Queued(next).Single(e => (string)e["name"] == "session_end"));
+            Assert.That(end["reason"], Is.EqualTo("recovered"));
+            Assert.That(end["fps_median"], Is.EqualTo(25L));
+            Assert.That((long)end["fps_seconds"], Is.InRange(18L, 20L), "the seconds counted by the last save");
+            Assert.That(end["quality"], Is.EqualTo("Medium"));
+        }
+
+        /* Scenario F6: off by the setting, nothing counted or sent. */
+        [Test]
+        public void CollectFpsOffSendsNoFrameRate()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous, collectFps: false);
+            client.Start();
+            Play(client, 50, 5);
+            client.Quit();
+
+            Assert.That(EndOf(client).Keys.Where(k => k.StartsWith("fps_")), Is.Empty);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain("frame_seconds"));
+        }
+
+        private static void Level(HintDotClient client, string name, object level, Dictionary<string, object> more = null)
+        {
+            var props = new Dictionary<string, object> { ["level"] = level };
+            if (more != null)
+            {
+                foreach (KeyValuePair<string, object> entry in more)
+                {
+                    props[entry.Key] = entry.Value;
+                }
+            }
+
+            client.Track(name, props);
+        }
+
+        /* The (attempt, passes) of the queued level events, in order. Null for an event without them. */
+        private List<string> Counts(HintDotClient client)
+        {
+            return Queued(client).Where(e => ((string)e["name"]).StartsWith("level_")).Select(e =>
+            {
+                Dictionary<string, object> props = Props(e);
+                return props.ContainsKey("attempt") ? props["attempt"] + "/" + props["passes"] : null;
+            }).ToList();
+        }
+
+        /* Scenario L1: two tries to the first pass, then a replay. Another level counts on its own. */
+        [Test]
+        public void LevelEventsCarryTheAttemptAndThePassesBeforeIt()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_fail", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", "2");
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0", "1/0", "2/0", "2/0", "3/1", "3/1", "1/0" }));
+            Assert.That(Props(Queued(client)[Queued(client).Count - 2])["attempt"], Is.EqualTo(3L),
+                "a number, so the server can count it");
+        }
+
+        /*
+         * Scenario L5: a complete that does not follow a start of its level is no win to the server, so it raises
+         * no pass: without a start, a second one, after another level's start. Each is warned about.
+         */
+        [Test]
+        public void ACompleteWithoutAnOpenStartRaisesNoPass()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_complete", 1);
+            Level(client, "level_fail", 1);
+            Level(client, "level_start", 2);
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "0/0", "1/0", "1/0", "1/1", "1/1", "1/0", "1/1", "2/1" }));
+            Assert.That(log.Warnings.Count(w => w.Contains("no open 'level_start'")), Is.EqualTo(4));
+        }
+
+        /* Scenario L5: a new session closes the open start, as the server pairs a session's events only. */
+        [Test]
+        public void ANewSessionClosesTheOpenStart()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            client.OnFocus(false);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            Level(client, "level_complete", 1);
+            client.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Level(next, "level_start", 1);
+            Level(next, "level_complete", 1);
+            next.Quit();
+
+            HintDotClient third = Client(HintDotMode.Anonymous);
+            third.Start();
+            Level(third, "level_complete", 1);
+            Level(third, "level_start", 1);
+
+            Assert.That(Counts(third), Is.EqualTo(new[] { "1/0", "1/0", "2/0", "2/0", "2/1", "3/1" }),
+                "one pass, from the second launch");
+        }
+
+        /* Scenario L1: the SDK's counts win over the game's own. */
+        [Test]
+        public void TheGamesOwnAttemptAndPassesAreReplaced()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", "boss", new Dictionary<string, object> { ["attempt"] = 9, ["passes"] = "x" });
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0" }));
+        }
+
+        /* Scenario L2: a relaunch goes on counting. */
+        [Test]
+        public void LevelCountsSurviveARelaunch()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            Level(first, "level_start", 1);
+            Level(first, "level_complete", 1);
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Level(next, "level_start", 1);
+
+            Assert.That(Counts(next).Last(), Is.EqualTo("2/1"));
+        }
+
+        /* Scenario L2: kept in memory until the yes, deleted by a no. */
+        [Test]
+        public void LevelCountsWaitForTheYesAndGoWithANo()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            Level(client, "level_start", 1);
+            Assert.That(File.Exists(Path.Combine(client.Directory, "state.json")), Is.False, "nothing on disk before the answer");
+
+            client.SetConsent(true);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0", "2/0" }), "the held start counted, the yes kept it");
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Contain("\"levels\""));
+
+            client.SetConsent(false);
+            Assert.That(File.ReadAllText(Path.Combine(client.Directory, "state.json")), Does.Not.Contain("\"levels\""));
+            client.SetConsent(true);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client).Last(), Is.EqualTo("1/0"), "a new install counts from zero");
+        }
+
+        /* Scenario L3: the anonymous id changes on Monday, the counts do not. */
+        [Test]
+        public void AnonymousLevelCountsOutliveTheWeeklyId()
+        {
+            clock.UtcNow = new DateTime(2026, 11, 29, 23, 0, 0, DateTimeKind.Utc); /* a Sunday */
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            string sunday = (string)Queued(client).Last()["anon_id"];
+
+            clock.Advance(TimeSpan.FromHours(2));
+            Level(client, "level_start", 1);
+
+            Assert.That(Queued(client).Last()["anon_id"], Is.Not.EqualTo(sunday));
+            Assert.That(Counts(client).Last(), Is.EqualTo("2/1"), "a replay the server could not see");
+        }
+
+        /* Scenario L4: no level, or no room under the cap: sent as the game gave it, with a warning for the room. */
+        [Test]
+        public void ALevelEventWithoutRoomOrLevelIsSentWithoutCounts()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.Track("level_start");
+            var full = new Dictionary<string, object>();
+            for (int i = 0; i < EventRules.MaxProps - 1; i++)
+            {
+                full["p" + i] = i;
+            }
+
+            Level(client, "level_start", 1, full);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { null, null, "1/0" }), "the full start was not counted");
+            Assert.That(log.Warnings, Has.Exactly(1).Contains("no room"));
+        }
+
+        /* Scenario L4: levels past the cap are sent without counts, with one warning; counted ones go on. */
+        [Test]
+        public void LevelsPastTheCapAreNotCounted()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int i = 0; i < HintDotClient.MaxCountedLevels; i++)
+            {
+                Level(client, "level_start", i);
+            }
+
+            Level(client, "level_start", "one more");
+            Level(client, "level_start", "and another");
+            Level(client, "level_start", 0);
+
+            List<string> counts = Counts(client);
+            Assert.That(counts.Skip(HintDotClient.MaxCountedLevels), Is.EqualTo(new[] { null, null, "2/0" }));
+            Assert.That(log.Warnings.Count(w => w.Contains("levels are counted")), Is.EqualTo(1));
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            client.Quit();
+            next.Start();
+            Level(next, "level_start", "one more");
+            Assert.That(Counts(next).Last(), Is.Null, "the saved counts keep the cap");
         }
     }
 }

@@ -1594,6 +1594,131 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Counts(client).Last(), Is.EqualTo("1/0"), "a new install counts from zero");
         }
 
+        /* Sends what is queued and answers it as the server does, naming the app's data epoch when given. */
+        private void SendAndAnswer(HintDotClient client, long? epoch)
+        {
+            client.Flush();
+            client.Tick();
+            string named = epoch.HasValue ? ",\"data_epoch\":" + epoch.Value : "";
+            transport.Answer(new HttpResult(202, null,
+                "{\"success\":true,\"data\":{\"accepted\":1,\"rejected\":0,\"refused\":[]" + named + "}}"));
+        }
+
+        private static object Epoch(Dictionary<string, object> e)
+        {
+            return e.TryGetValue("data_epoch", out object epoch) ? epoch : null;
+        }
+
+        /*
+         * Scenario L6: no epoch before the first answer names one, then each counted level event carries it, and a
+         * relaunch keeps it. An event without counts carries none.
+         */
+        [Test]
+        public void CountedLevelEventsCarryTheDataEpochTheServerNamed()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            Level(first, "level_start", 1);
+            Assert.That(Epoch(Queued(first).Last()), Is.Null, "none known yet");
+
+            SendAndAnswer(first, 1765000000000);
+            Level(first, "level_complete", 1);
+            Level(first, "level_start", null);
+            first.Track("shop_buy");
+            List<Dictionary<string, object>> queued = Queued(first);
+            Assert.That(queued.Select(Epoch), Is.EqualTo(new object[] { 1765000000000L, null, null }),
+                "the complete counted, the start without a level and the custom event not");
+            first.Quit();
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Level(next, "level_start", 1);
+            Assert.That(Epoch(Queued(next).Last()), Is.EqualTo(1765000000000L), "kept in state.json");
+        }
+
+        /*
+         * Scenario L7: the first epoch keeps the counts, another one clears them, and an answer without one changes
+         * nothing.
+         */
+        [Test]
+        public void AnotherDataEpochClearsTheLevelCounts()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            SendAndAnswer(client, 1765000000000);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client).Last(), Is.EqualTo("2/1"), "the first epoch learned keeps the counts");
+
+            SendAndAnswer(client, null);
+            Level(client, "level_start", 1);
+            Assert.That(Counts(client).Last(), Is.EqualTo("3/1"), "an answer without an epoch changes nothing");
+
+            SendAndAnswer(client, 1766000000000);
+            Level(client, "level_start", 1);
+            Dictionary<string, object> start = Queued(client).Last();
+            Assert.That(Props(start)["attempt"] + "/" + Props(start)["passes"], Is.EqualTo("1/0"),
+                "the app's data was deleted: counted as a new install");
+            Assert.That(Epoch(start), Is.EqualTo(1766000000000L));
+        }
+
+        /* Scenario L7: every answer names the epoch, and the same one again clears nothing. */
+        [Test]
+        public void TheSameDataEpochAgainKeepsTheLevelCounts()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            SendAndAnswer(client, 1765000000000);
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            SendAndAnswer(client, 1765000000000);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client).Last(), Is.EqualTo("2/1"));
+        }
+
+        /* Scenario L6: a level event the SDK could not count carries no epoch, so the game's own numbers stay its own. */
+        [Test]
+        public void ALevelEventWithoutRoomForTheCountsCarriesNoEpoch()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            SendAndAnswer(client, 1765000000000);
+            var full = new Dictionary<string, object>();
+            for (int i = 0; i < EventRules.MaxProps - 1; i++)
+            {
+                full["p" + i] = i;
+            }
+
+            Level(client, "level_start", 1, full);
+
+            Assert.That(Epoch(Queued(client).Last()), Is.Null);
+        }
+
+        /* Scenario L7: an epoch that is not a whole number is no epoch: the counts and the kept one stay. */
+        [Test]
+        public void AnUnreadableDataEpochIsIgnored()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            Level(client, "level_complete", 1);
+            SendAndAnswer(client, 1765000000000);
+            foreach (string named in new[] { "\"1766000000000\"", "1.5", "null", "{}" })
+            {
+                client.Track("ping");
+                client.Flush();
+                client.Tick();
+                transport.Answer(new HttpResult(202, null, "{\"success\":true,\"data\":{\"data_epoch\":" + named + "}}"));
+            }
+
+            Level(client, "level_start", 1);
+            Dictionary<string, object> start = Queued(client).Last();
+            Assert.That(Props(start)["attempt"] + "/" + Props(start)["passes"], Is.EqualTo("2/1"));
+            Assert.That(Epoch(start), Is.EqualTo(1765000000000L));
+        }
+
         /* Scenario L3: the anonymous id changes on Monday, the counts do not. */
         [Test]
         public void AnonymousLevelCountsOutliveTheWeeklyId()

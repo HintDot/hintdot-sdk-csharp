@@ -155,9 +155,9 @@ namespace HintDotSdk.Core
                     Url = config.Endpoint.TrimEnd('/') + IngestPath,
                     ApiKey = config.ApiKey,
                     Sdk = config.Sdk,
-                    Debug = config.Debug,
                     Interval = config.Debug ? DebugSendInterval : SendInterval,
                     Verbose = config.VerboseLog,
+                    DataEpoch = OnDataEpoch,
                 });
         }
 
@@ -279,15 +279,19 @@ namespace HintDotSdk.Core
                 DateTime now = host.Clock.UtcNow;
                 Wake(now);
                 bool level = name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent;
+                long? epoch = null;
                 if (level)
                 {
                     /* A session that timed out ends first: its open start must not be closed by the next session's outcome. */
                     EnsureSession(now);
                     bool closes = CloseLevel(name, clean);
-                    CountLevel(name, clean, closes);
+                    if (CountLevel(name, clean, closes))
+                    {
+                        epoch = state.DataEpoch;
+                    }
                 }
 
-                TrackLocked(name, clean, now);
+                TrackLocked(name, clean, now, dataEpoch: epoch);
                 /* A funnel step: a player who quits before the interval and never returns would lose it. */
                 if (level)
                 {
@@ -334,13 +338,13 @@ namespace HintDotSdk.Core
          * to a first pass off each event instead of the player's whole history. Saved at once: a kill would
          * otherwise number the next start again. A complete raises the passes only when it closes an open start
          * (closes), since the server counts no win otherwise. Skipped without a level, without room under the
-         * property cap, and for a level past MaxCountedLevels.
+         * property cap, and for a level past MaxCountedLevels. True when the counts were added.
          */
-        private void CountLevel(string name, Dictionary<string, object> props, bool closes)
+        private bool CountLevel(string name, Dictionary<string, object> props, bool closes)
         {
             if (!props.TryGetValue("level", out object raw) || raw == null)
             {
-                return;
+                return false;
             }
 
             int room = EventRules.MaxProps - props.Count + (props.ContainsKey(AttemptProp) ? 1 : 0)
@@ -349,7 +353,7 @@ namespace HintDotSdk.Core
             {
                 log.Warn("Event '" + name + "' has no room for the SDK's '" + AttemptProp + "' and '" + PassesProp
                          + "': it is sent without them.");
-                return;
+                return false;
             }
 
             string key = LevelKey(props);
@@ -364,7 +368,7 @@ namespace HintDotSdk.Core
                         levelsFullWarned = true;
                     }
 
-                    return;
+                    return false;
                 }
 
                 count = new LevelCount();
@@ -384,6 +388,33 @@ namespace HintDotSdk.Core
             }
 
             Save();
+            return true;
+        }
+
+        /*
+         * From the dispatcher, outside its lock: the server named the app's data epoch. Another than the kept one means
+         * the app's data was deleted there, so the level counts start again, as for a new install. The first one an
+         * install learns is only kept: whether a deletion came before cannot be told.
+         */
+        private void OnDataEpoch(long epoch)
+        {
+            lock (gate)
+            {
+                if (state.DataEpoch == epoch)
+                {
+                    return;
+                }
+
+                if (state.DataEpoch.HasValue && state.Levels.Count > 0)
+                {
+                    state.Levels.Clear();
+                    levelsFullWarned = false;
+                    Info("The app's data was deleted on the server: the level counts start again.");
+                }
+
+                state.DataEpoch = epoch;
+                Save();
+            }
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -1004,11 +1035,11 @@ namespace HintDotSdk.Core
         }
 
         private void TrackLocked(string name, Dictionary<string, object> props, DateTime now, string stack = null,
-            IList<StackFrame> frames = null)
+            IList<StackFrame> frames = null, long? dataEpoch = null)
         {
             EnsureSession(now);
             SessionSnapshot session = tracker.Current;
-            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames);
+            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames, dataEpoch);
         }
 
         private void EnsureSession(DateTime now)
@@ -1105,10 +1136,11 @@ namespace HintDotSdk.Core
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
-            string stack = null, string log = null, IList<StackFrame> frames = null)
+            string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null)
         {
             var e = new HintDotEvent
             {
+                DataEpoch = dataEpoch,
                 Stack = stack,
                 Frames = frames,
                 Log = log,

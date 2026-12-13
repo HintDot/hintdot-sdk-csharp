@@ -96,6 +96,12 @@ namespace HintDotSdk.Core
         /// Never <c>null</c>.
         /// </summary>
         public Dictionary<string, LevelCount> Levels = new Dictionary<string, LevelCount>();
+
+        /// <summary>
+        /// The app's data epoch as the server last named it (<c>data_epoch</c> in its answer, epoch milliseconds):
+        /// the data <see cref="Levels"/> were counted for. <c>null</c> before the first answer that names one.
+        /// </summary>
+        public long? DataEpoch;
     }
 
     /// <summary>One level's counts on this install.</summary>

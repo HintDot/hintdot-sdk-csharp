@@ -16,14 +16,17 @@ namespace HintDotSdk.Core
         /// <summary>The SDK and its version, <c>unity/0.1.0</c>: marks the batch as an SDK's.</summary>
         public string Sdk;
 
-        /// <summary>True for the Editor and development builds: the server hides them in reports.</summary>
-        public bool Debug;
-
         /// <summary>How often to look for queued batches while nothing else asks for a send.</summary>
         public TimeSpan Interval;
 
         /// <summary>True to tell <see cref="ILog.Info"/> each send's outcome and going offline.</summary>
         public bool Verbose;
+
+        /// <summary>
+        /// Told the app's data epoch (<c>data_epoch</c>, epoch milliseconds) each accepted batch's answer names, outside
+        /// the dispatcher's lock and on the thread the answer came on. <c>null</c> to ignore it.
+        /// </summary>
+        public Action<long> DataEpoch;
     }
 
     /// <summary>
@@ -180,6 +183,17 @@ namespace HintDotSdk.Core
 
         private void OnAnswer(QueuedFile file, HttpResult result)
         {
+            long? epoch = Answered(file, result);
+            if (epoch.HasValue)
+            {
+                settings.DataEpoch?.Invoke(epoch.Value);
+            }
+        }
+
+        /* Applies the answer; the data epoch an accepted batch's answer names, else null. */
+        private long? Answered(QueuedFile file, HttpResult result)
+        {
+            long? epoch = null;
             lock (gate)
             {
                 inFlight = false;
@@ -191,7 +205,11 @@ namespace HintDotSdk.Core
                 {
                     case SendAction.Delete:
                         Info("Sent " + file.Lines.Count + " event(s): HTTP " + result.Status + ".");
-                        LogRefused(file, result.Body);
+                        Dictionary<string, object> data = AnswerData(result.Body);
+                        LogRefused(file, data);
+                        epoch = data != null && data.TryGetValue("data_epoch", out object named) && named is long n
+                            ? n
+                            : (long?)null;
                         queue.Delete(file);
                         break;
                     case SendAction.Drop:
@@ -208,7 +226,7 @@ namespace HintDotSdk.Core
                             backoffUntil = now + SendPolicy.Backoff(failures, random);
                             Info("A batch of " + file.Lines.Count + " event(s) is too large (HTTP 413) and could not be "
                                  + "split now: next try in " + Seconds(backoffUntil - now) + ".");
-                            return;
+                            return null;
                         }
 
                         if (outcome == SplitOutcome.Split)
@@ -227,14 +245,14 @@ namespace HintDotSdk.Core
                         log.Warn("The server does not know this API key (HTTP 401). Sending stops until the next "
                                  + "launch; queued events are kept.");
                         stopped = true;
-                        return;
+                        return null;
                     case SendAction.Retry:
                         failures++;
                         backoffUntil = now + decision.Delay;
                         Info("Sending " + file.Lines.Count + " event(s) failed ("
                              + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + "): next try in "
                              + Seconds(decision.Delay) + ".");
-                        return;
+                        return null;
                 }
 
                 /* Answered: the rest of a backlog goes at the next tick, new events at the interval. */
@@ -242,6 +260,8 @@ namespace HintDotSdk.Core
                 backoffUntil = DateTime.MinValue;
                 nextLook = queue.HasSealed() ? DateTime.MinValue : now + settings.Interval;
             }
+
+            return epoch;
         }
 
         /*
@@ -250,11 +270,9 @@ namespace HintDotSdk.Core
          * rule the device does not check (or a newer one) still shows in the developer's console. A
          * body that is not that shape is ignored: the batch was taken either way.
          */
-        private void LogRefused(QueuedFile file, string body)
+        private void LogRefused(QueuedFile file, Dictionary<string, object> data)
         {
-            Dictionary<string, object> answer = body == null ? null : JsonReader.TryParseObject(body);
-            if (answer == null || !(answer.TryGetValue("data", out object data) && data is Dictionary<string, object> fields)
-                || !(fields.TryGetValue("refused", out object list) && list is List<object> refused))
+            if (data == null || !(data.TryGetValue("refused", out object list) && list is List<object> refused))
             {
                 return;
             }
@@ -274,6 +292,13 @@ namespace HintDotSdk.Core
                          + (string.IsNullOrEmpty(field) ? "" : " (" + field + ")")
                          + ".");
             }
+        }
+
+        /* The answer's data object, or null when the body is not JSON of the server's envelope. */
+        private static Dictionary<string, object> AnswerData(string body)
+        {
+            Dictionary<string, object> answer = body == null ? null : JsonReader.TryParseObject(body);
+            return answer != null && answer.TryGetValue("data", out object data) ? data as Dictionary<string, object> : null;
         }
 
         private void Info(string message)
@@ -304,7 +329,6 @@ namespace HintDotSdk.Core
             JsonWriter.AppendString(text, HintDotEvent.Iso(now));
             text.Append(",\"sdk\":");
             JsonWriter.AppendString(text, settings.Sdk);
-            text.Append(",\"debug\":").Append(settings.Debug ? "true" : "false");
             text.Append(",\"events\":[");
             for (int i = 0; i < file.Lines.Count; i++)
             {

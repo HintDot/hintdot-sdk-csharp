@@ -74,6 +74,13 @@ namespace HintDotSdk.Core
         /// </summary>
         public string Log;
 
+        /// <summary>
+        /// The app's data epoch the event's level counts were made for (<see cref="SdkState.DataEpoch"/>): the server
+        /// drops the counts when the app's data was deleted since. <c>null</c> for an event without them, or before the
+        /// SDK learned one, and then not sent.
+        /// </summary>
+        public long? DataEpoch;
+
         /// <summary>The event as one line of JSON, without a line break.</summary>
         public string ToJson()
         {
@@ -117,6 +124,11 @@ namespace HintDotSdk.Core
             if (SessionNum > 0)
             {
                 text.Append(",\"session_num\":").Append(SessionNum.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (DataEpoch.HasValue)
+            {
+                text.Append(",\"data_epoch\":").Append(DataEpoch.Value.ToString(CultureInfo.InvariantCulture));
             }
 
             text.Append(",\"props\":");

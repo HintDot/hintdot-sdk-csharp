@@ -1530,6 +1530,21 @@ namespace HintDotSdk.Core.Tests
                 "one pass, from the second launch");
         }
 
+        /* Scenario L5: a session that timed out without a tick (a laptop asleep) ends before the outcome is judged. */
+        [Test]
+        public void AnOutcomeAfterATimeoutWithoutATickClosesNoStart()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            Level(client, "level_start", 1);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            Level(client, "level_complete", 1);
+            Level(client, "level_start", 1);
+
+            Assert.That(Counts(client), Is.EqualTo(new[] { "1/0", "1/0", "2/0" }),
+                "the start of the ended session is not won by the next session's complete");
+        }
+
         /* Scenario L1: the SDK's counts win over the game's own. */
         [Test]
         public void TheGamesOwnAttemptAndPassesAreReplaced()

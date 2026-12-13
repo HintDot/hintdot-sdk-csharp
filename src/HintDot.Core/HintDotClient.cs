@@ -281,6 +281,8 @@ namespace HintDotSdk.Core
                 bool level = name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent;
                 if (level)
                 {
+                    /* A session that timed out ends first: its open start must not be closed by the next session's outcome. */
+                    EnsureSession(now);
                     bool closes = CloseLevel(name, clean);
                     CountLevel(name, clean, closes);
                 }

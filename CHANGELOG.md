@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+- **Nothing before the player answers:** full mode no longer keeps events in memory until the consent answer. They
+  are dropped, and a "yes" starts the install's first session at that moment, with `session_start` and
+  `first_launch`. `HintDotStatus.Held` and `HintDotClient.MaxHeld` are gone.
 - **No `debug` field in a batch:** the server keeps builds apart by key, one app per build kind, and never read
   it. Development builds still send every 2 seconds.
 - **Level counts follow a data deletion:** the server names the app's data epoch in each answer, and the SDK keeps
   it in `state.json`. After "Delete all data" in HintDot the epoch changes and the level counts start again, so the
   first attempts after it are not replays. Level events carry the epoch they were counted for (`data_epoch`), and
   the server drops the counts of those counted before the deletion.
+- **Focus before the answer counts:** a game unfocused or paused before the consent answer starts its first session
+  inactive at the yes, not as played.
 
 ## 0.1.0-rc.4
 

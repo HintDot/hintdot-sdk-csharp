@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.5
 
 - **Events go to `/v1/events`:** `HintDotClient.IngestPath` was `/api/v1/events`. The endpoint stays
   `https://api.hintdot.com`, and the service still accepts the old path from earlier versions.

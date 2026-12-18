@@ -18,13 +18,14 @@ namespace HintDotSdk.Core
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
     /// <see cref="Frame"/> once per rendered frame counts the frame rate.
-    /// <see cref="Track"/> and <see cref="ReportError"/> may be called from any thread. Calls before
+    /// <see cref="Track"/>, <see cref="ReportError"/>, <see cref="SendFeedback"/> and <see cref="AddLogLine"/> may be
+    /// called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
     /// </para>
     /// <para>
-    /// Full mode waits for the player's answer: until <see cref="SetConsent"/> the events are held in memory only,
-    /// nothing is written to disk or sent. <c>true</c> sends what was held under a new install id and collects from
-    /// then on. <c>false</c> drops what was held, or the id and its queue after an earlier <c>true</c>, and stops
+    /// Full mode collects nothing until the player answers <see cref="SetConsent"/>: events before the answer are
+    /// dropped, nothing is kept in memory, written to disk or sent. <c>true</c> makes a new install id and starts a
+    /// session with it. <c>false</c> deletes the id and its queue after an earlier <c>true</c>, and stops
     /// collecting. Anonymous mode collects from <see cref="Start"/> without an identifier, whatever the answer.
     /// <see cref="SetOptOut"/> with <c>true</c> stops all collection in either mode.
     /// </para>
@@ -33,7 +34,7 @@ namespace HintDotSdk.Core
     public sealed class HintDotClient : IDisposable
     {
         /// <summary>The ingestion path under <see cref="HintDotConfig.Endpoint"/>.</summary>
-        public const string IngestPath = "/api/v1/events";
+        public const string IngestPath = "/v1/events";
 
         /// <summary>How often the open session is saved for recovery after a crash.</summary>
         public static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(10);
@@ -90,14 +91,6 @@ namespace HintDotSdk.Core
         /// </summary>
         public const string CrashEvent = "crash";
 
-        /// <summary>
-        /// The most events full mode holds in memory while it waits for the player's answer. Later ones are dropped
-        /// with one warning, except <c>session_start</c>, <c>session_end</c> and <c>crash</c>: without them a "yes"
-        /// would send sessions with no start or end and number them wrong. At one <c>heartbeat</c> a
-        /// <see cref="HeartbeatInterval"/> that is hours of play.
-        /// </summary>
-        public const int MaxHeld = 1000;
-
         private readonly HintDotConfig config;
         private readonly HintDotHost host;
         private readonly ILog log;
@@ -111,11 +104,14 @@ namespace HintDotSdk.Core
         private readonly ErrorFilter warnings = new ErrorFilter();
         private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
-        private readonly List<HintDotEvent> held = new List<HintDotEvent>();
         private readonly FrameStats frameStats = new FrameStats();
+        private readonly LogTail logTail = new LogTail();
+
+        /* When this run's last messages were sent, for FeedbackRules.MaxPerMinute. */
+        private readonly Queue<DateTime> feedbackSent = new Queue<DateTime>();
+        private bool feedbackLimitWarned;
 
         private QueueWriter writer;
-        private bool heldFullWarned;
         private bool levelsFullWarned;
 
         /* The level of the session's open start, null when its last level event was an outcome or none was sent. */
@@ -155,9 +151,9 @@ namespace HintDotSdk.Core
                     Url = config.Endpoint.TrimEnd('/') + IngestPath,
                     ApiKey = config.ApiKey,
                     Sdk = config.Sdk,
-                    Debug = config.Debug,
                     Interval = config.Debug ? DebugSendInterval : SendInterval,
                     Verbose = config.VerboseLog,
+                    DataEpoch = OnDataEpoch,
                 });
         }
 
@@ -195,18 +191,12 @@ namespace HintDotSdk.Core
         public EventQueue Queue => queue;
 
         /// <summary>
-        /// What is queued and held and how sending goes. Reads the queue folder, so call it at most a few times a
+        /// What is queued and how sending goes. Reads the queue folder, so call it at most a few times a
         /// second, not every frame. Any thread.
         /// </summary>
         public HintDotStatus Status()
         {
-            int heldCount;
-            lock (gate)
-            {
-                heldCount = held.Count;
-            }
-
-            return new HintDotStatus(queue.Count(), heldCount, dispatcher.State);
+            return new HintDotStatus(queue.Count(), dispatcher.State);
         }
 
         /// <summary>
@@ -216,7 +206,8 @@ namespace HintDotSdk.Core
         public HangWatch Hangs => hangs;
 
         /// <summary>
-        /// Loads the stored state and, unless the player opted out, ends a session the previous run left open
+        /// Loads the stored state and, unless the player opted out, said no, or has not answered in full mode, ends a
+        /// session the previous run left open
         /// (<c>reason: recovered</c>, with its <c>cause</c>: <c>crash</c> when
         /// <see cref="HintDotHost.CrashFolder"/> holds a crash report written since it started, <c>hang</c> when
         /// the game was frozen at the end, else <c>unknown</c>) and starts a new one. Idempotent.
@@ -266,7 +257,7 @@ namespace HintDotSdk.Core
 
                 if (!Collecting)
                 {
-                    Info("Dropped \"" + name + "\": " + (state.OptedOut ? "the player opted out." : "the player said no."));
+                    Info("Dropped \"" + name + "\": " + (state.OptedOut ? "the player opted out." : Waiting ? "the player has not answered yet." : "the player said no."));
                     return;
                 }
 
@@ -279,13 +270,19 @@ namespace HintDotSdk.Core
                 DateTime now = host.Clock.UtcNow;
                 Wake(now);
                 bool level = name == LevelStartEvent || name == LevelCompleteEvent || name == LevelFailEvent;
+                long? epoch = null;
                 if (level)
                 {
+                    /* A session that timed out ends first: its open start must not be closed by the next session's outcome. */
+                    EnsureSession(now);
                     bool closes = CloseLevel(name, clean);
-                    CountLevel(name, clean, closes);
+                    if (CountLevel(name, clean, closes))
+                    {
+                        epoch = state.DataEpoch;
+                    }
                 }
 
-                TrackLocked(name, clean, now);
+                TrackLocked(name, clean, now, dataEpoch: epoch);
                 /* A funnel step: a player who quits before the interval and never returns would lose it. */
                 if (level)
                 {
@@ -332,13 +329,13 @@ namespace HintDotSdk.Core
          * to a first pass off each event instead of the player's whole history. Saved at once: a kill would
          * otherwise number the next start again. A complete raises the passes only when it closes an open start
          * (closes), since the server counts no win otherwise. Skipped without a level, without room under the
-         * property cap, and for a level past MaxCountedLevels.
+         * property cap, and for a level past MaxCountedLevels. True when the counts were added.
          */
-        private void CountLevel(string name, Dictionary<string, object> props, bool closes)
+        private bool CountLevel(string name, Dictionary<string, object> props, bool closes)
         {
             if (!props.TryGetValue("level", out object raw) || raw == null)
             {
-                return;
+                return false;
             }
 
             int room = EventRules.MaxProps - props.Count + (props.ContainsKey(AttemptProp) ? 1 : 0)
@@ -347,7 +344,7 @@ namespace HintDotSdk.Core
             {
                 log.Warn("Event '" + name + "' has no room for the SDK's '" + AttemptProp + "' and '" + PassesProp
                          + "': it is sent without them.");
-                return;
+                return false;
             }
 
             string key = LevelKey(props);
@@ -362,7 +359,7 @@ namespace HintDotSdk.Core
                         levelsFullWarned = true;
                     }
 
-                    return;
+                    return false;
                 }
 
                 count = new LevelCount();
@@ -382,6 +379,34 @@ namespace HintDotSdk.Core
             }
 
             Save();
+            return true;
+        }
+
+        /*
+         * From the dispatcher, outside its lock: the server named the app's data epoch. Another than the kept one means
+         * the app's data was deleted there, so the level counts start again, as for a new install. The first one an
+         * install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is kept:
+         * the answer was to a message sent without consent, or came after a "no" or an opt-out.
+         */
+        private void OnDataEpoch(long epoch)
+        {
+            lock (gate)
+            {
+                if (!Collecting || state.DataEpoch == epoch)
+                {
+                    return;
+                }
+
+                if (state.DataEpoch.HasValue && state.Levels.Count > 0)
+                {
+                    state.Levels.Clear();
+                    levelsFullWarned = false;
+                    Info("The app's data was deleted on the server: the level counts start again.");
+                }
+
+                state.DataEpoch = epoch;
+                Save();
+            }
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -499,11 +524,133 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
+        /// Sends a message the player wrote in the game's own form, with the category the player picked. It goes at once,
+        /// without waiting for the send interval: a player often quits right after writing.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// With the player's consent, or in anonymous mode, it is an event of the open session like any other: it carries
+        /// the install id or the anonymous id, the session and the next number in it, and waits in the queue on disk
+        /// while offline. Without consent (full mode before the answer, after a "no", after <see cref="SetOptOut"/>) it is
+        /// still sent, because the player asked to send it, but as the message alone: no install id, anonymous id,
+        /// session or session number, and nothing else is collected because of it. Such a message is held in memory
+        /// only, never on disk, and a failed send is tried again while the game runs.
+        /// </para>
+        /// <para>
+        /// <paramref name="attachDetails"/> is the player's answer to the form's "Attach technical details" check, off
+        /// unless the player ticks it. On, the message carries the last <see cref="LogTail.MaxLength"/> characters of the
+        /// game's log (<see cref="AddLogLine"/>), every absolute path cut to its file name. Without consent it also adds
+        /// the game's version, platform and engine, which the message otherwise goes without.
+        /// </para>
+        /// <para>
+        /// Checked on the device, each with a warning and never an exception: a <c>null</c>, empty or blank text is not
+        /// sent. A text over <see cref="FeedbackRules.MaxTextLength"/> characters is sent cut. A category other than
+        /// <see cref="FeedbackRules.Bug"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
+        /// Properties that break <see cref="EventRules"/> are left out. More than <see cref="FeedbackRules.MaxPerMinute"/>
+        /// messages in a minute are dropped.
+        /// </para>
+        /// </remarks>
+        /// <param name="text">what the player wrote</param>
+        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
+        /// <param name="props">the game's own properties (the level, a save slot), may be <c>null</c>. Copied</param>
+        /// <param name="attachDetails">true when the player chose to attach technical details</param>
+        public void SendFeedback(string text, string category = null, IDictionary<string, object> props = null,
+            bool attachDetails = false)
+        {
+            lock (gate)
+            {
+                if (!Open())
+                {
+                    return;
+                }
+
+                string sent = FeedbackRules.Text(text, out bool cut);
+                if (sent == null)
+                {
+                    log.Warn("A feedback message without text is not sent.");
+                    return;
+                }
+
+                if (cut)
+                {
+                    log.Warn("A feedback message is longer than " + FeedbackRules.MaxTextLength
+                             + " characters: it is sent cut.");
+                }
+
+                if (!FeedbackRules.IsCategory(category))
+                {
+                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "' and '"
+                             + FeedbackRules.Other + "': the message is sent without a category.");
+                    category = null;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                if (!FeedbackRules.AdmitAt(feedbackSent, now))
+                {
+                    if (!feedbackLimitWarned)
+                    {
+                        log.Warn("More than " + FeedbackRules.MaxPerMinute
+                                 + " feedback messages in a minute: further ones are dropped.");
+                        feedbackLimitWarned = true;
+                    }
+
+                    return;
+                }
+
+                feedbackLimitWarned = false;
+                Dictionary<string, object> clean = FeedbackRules.Props(category, props, out string problem);
+                if (problem != null)
+                {
+                    log.Warn(problem);
+                }
+
+                string attached = attachDetails ? logTail.Text() : null;
+                if (Collecting)
+                {
+                    Wake(now);
+                    EnsureSession(now);
+                    Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
+                        log: string.IsNullOrEmpty(attached) ? null : attached, text: sent);
+                }
+                else
+                {
+                    dispatcher.Hold(new HintDotEvent
+                    {
+                        EventId = UuidV7.New(now),
+                        Name = FeedbackRules.EventName,
+                        ClientTime = now,
+                        AppVersion = attachDetails ? config.AppVersion ?? string.Empty : null,
+                        Platform = attachDetails ? config.Platform ?? string.Empty : null,
+                        Engine = attachDetails ? config.Engine : null,
+                        EngineVersion = attachDetails ? config.EngineVersion : null,
+                        Props = clean,
+                        Log = string.IsNullOrEmpty(attached) ? null : attached,
+                        Text = sent,
+                    }.ToJson());
+                    Info("Holding a feedback message sent without consent.");
+                }
+            }
+
+            dispatcher.Flush();
+        }
+
+        /// <summary>
+        /// Keeps one line of the game's log in memory for a message that attaches it (<see cref="SendFeedback"/>): the
+        /// last <see cref="LogTail.MaxLength"/> characters, every absolute path cut to its file name. Never written to
+        /// disk or sent otherwise. The engine layer feeds every line, whatever <see cref="HintDotConfig.ReportLevel"/>
+        /// sends as events.
+        /// </summary>
+        public void AddLogLine(string line)
+        {
+            logTail.Add(line);
+        }
+
+        /// <summary>
         /// Records the player's answer. It is stored, so later launches keep it. In full mode <c>true</c> gives the
-        /// install a new id: the events held since launch are queued under it, the open session goes on, and
-        /// <c>first_launch</c> follows. After an earlier <c>false</c> it starts a new session as a new install.
-        /// <c>false</c> drops the held events, or the id with every queued event and the open session after an
-        /// earlier <c>true</c>, sends nothing (no <c>session_end</c>) and stops collecting, on later launches too.
+        /// install a new id and starts its first session, with <c>session_start</c> and <c>first_launch</c>: nothing
+        /// from before the answer is sent. After an earlier <c>false</c> it is a new install the same way.
+        /// <c>false</c> deletes the id with every queued event and the open session after an earlier <c>true</c>,
+        /// sends nothing (no <c>session_end</c>) and stops collecting, on later launches too.
         /// In anonymous mode the answer is stored and changes nothing sent. Repeating the current answer does
         /// nothing, and so does any answer while the player has opted out (<see cref="SetOptOut"/>).
         /// </summary>
@@ -527,9 +674,8 @@ namespace HintDotSdk.Core
 
                 if (!granted)
                 {
-                    /* Refused or withdrawn: nothing held or queued leaves the device, and nothing more is collected. */
+                    /* Refused or withdrawn: nothing queued leaves the device, and nothing more is collected. */
                     tracker.End();
-                    held.Clear();
                     queue.Clear();
                     dispatcher.Reset();
                     state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
@@ -537,61 +683,23 @@ namespace HintDotSdk.Core
                     return;
                 }
 
-                bool waited = state.Consent == HintDotConsent.Unknown;
+                /* Nothing was collected before the answer or after a "no": the install and its first session start now. */
                 state.Consent = HintDotConsent.Granted;
                 state.InstallId = Guid.NewGuid().ToString("D");
                 state.AnonId = null;
                 state.AnonWeek = null;
                 state.FirstLaunchSent = false;
                 state.SessionCount = 0;
-                if (!waited)
-                {
-                    /* Collecting stopped at the "no": this is a new install from now on. */
-                    StartHelpers();
-                    Begin(now);
-                    return;
-                }
-
-                /* The session goes on: ending it here would read as the player quitting at the dialog. */
-                Release();
-                TrackLocked("first_launch", new Dictionary<string, object>(), now);
-                state.FirstLaunchSent = true;
-                SaveSession(now);
-                dispatcher.Flush();
+                StartHelpers();
+                Begin(now);
             }
-        }
-
-        /*
-         * Queues the events held while waiting for the answer, under the install id just made. Each session among
-         * them counts as one of the install's sessions.
-         */
-        private void Release()
-        {
-            Info("The player said yes: " + held.Count + " held event(s) queued under the new install id.");
-            string lastSession = null;
-            foreach (HintDotEvent e in held)
-            {
-                if (e.SessionId != lastSession)
-                {
-                    state.SessionCount++;
-                    lastSession = e.SessionId;
-                }
-
-                e.InstallId = state.InstallId;
-                e.AnonId = null;
-                e.SessionNum = state.SessionCount;
-                queue.Append(e.ToJson(), EventQueue.IsEssential(e.Name));
-            }
-
-            held.Clear();
-            writer?.Signal();
         }
 
         /// <summary>
         /// The player's "do not count me", for a game's settings or privacy screen rather than the consent
         /// dialog: the objection anonymous mode must allow. In full mode a <c>false</c> answer to
         /// <see cref="SetConsent"/> already stops collecting.
-        /// <c>true</c> deletes the held events, the queue, the install id, the consent answer and the open session
+        /// <c>true</c> deletes the queue, the install id, the consent answer and the open session
         /// without sending a <c>session_end</c>, and stops all collection, on later launches too. <c>false</c>
         /// starts again with a new session, as on a first launch with no answer. Repeating the current choice does
         /// nothing.
@@ -608,7 +716,6 @@ namespace HintDotSdk.Core
                 if (optedOut)
                 {
                     tracker.End();
-                    held.Clear();
                     queue.Clear();
                     dispatcher.Reset();
                     state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
@@ -617,10 +724,12 @@ namespace HintDotSdk.Core
                 }
 
                 state.OptedOut = false;
-                /* Saved here: in full mode Begin writes nothing until the player answers. */
                 store.Save(state);
-                StartHelpers();
-                Begin(host.Clock.UtcNow);
+                if (Collecting)
+                {
+                    StartHelpers();
+                    Begin(host.Clock.UtcNow);
+                }
             }
         }
 
@@ -633,43 +742,55 @@ namespace HintDotSdk.Core
         /// </summary>
         public void Tick()
         {
+            bool heldOnly;
             lock (gate)
             {
-                if (!Open() || !Collecting)
+                if (!Open())
                 {
                     return;
                 }
 
-                DateTime now = host.Clock.UtcNow;
-                hangs?.Beat(now, tracker.Active);
-                DateTime? quietSince = tracker.Advance(now);
-                if (quietSince.HasValue)
+                /* Not collecting: only a message held in memory (SendFeedback) may go. */
+                heldOnly = !Collecting;
+                if (!heldOnly)
                 {
-                    EndSession("timeout", quietSince.Value);
-                }
-
-                /* Back from a freeze: the stored session must stop saying it is frozen. */
-                if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
-                {
-                    SaveSession(now);
-                }
-
-                stallRecorded = false;
-
-                /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
-                if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
-                    && host.IsOnline())
-                {
-                    Heartbeat(true, now);
-                }
-
-                if (writer == null)
-                {
-                    queue.Persist();
+                    TickCollecting();
                 }
             }
 
-            dispatcher.Tick();
+            dispatcher.Tick(heldOnly);
+        }
+
+        /* Tick's part for a collecting SDK. Under the lock. */
+        private void TickCollecting()
+        {
+            DateTime now = host.Clock.UtcNow;
+            hangs?.Beat(now, tracker.Active);
+            DateTime? quietSince = tracker.Advance(now);
+            if (quietSince.HasValue)
+            {
+                EndSession("timeout", quietSince.Value);
+            }
+
+            /* Back from a freeze: the stored session must stop saying it is frozen. */
+            if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
+            {
+                SaveSession(now);
+            }
+
+            stallRecorded = false;
+
+            /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
+            if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
+                && host.IsOnline())
+            {
+                Heartbeat(true, now);
+            }
+
+            if (writer == null)
+            {
+                queue.Persist();
+            }
         }
 
         /// <summary>
@@ -788,19 +909,16 @@ namespace HintDotSdk.Core
             Quit();
         }
 
-        /* Full mode collects nothing after a "no". */
+        /* Full mode collects nothing before the answer or after a "no". */
         private bool Collecting =>
-            !state.OptedOut && !(config.Mode == HintDotMode.Full && state.Consent == HintDotConsent.Denied);
+            !state.OptedOut && !(config.Mode == HintDotMode.Full && state.Consent != HintDotConsent.Granted);
 
-        /* Full mode before the answer: events stay in memory, nothing reaches the disk or the network. */
+        /* Full mode before the answer: nothing is kept, written or sent. */
         private bool Waiting => config.Mode == HintDotMode.Full && state.Consent == HintDotConsent.Unknown;
 
         private void Save()
         {
-            if (!Waiting)
-            {
-                store.Save(state);
-            }
+            store.Save(state);
         }
 
         private bool Open()
@@ -813,12 +931,19 @@ namespace HintDotSdk.Core
             bool send;
             lock (gate)
             {
-                if (!Open() || !Collecting)
+                if (!Open())
                 {
                     return;
                 }
 
                 DateTime now = host.Clock.UtcNow;
+                if (!Collecting)
+                {
+                    /* No session to time: only whether the game is in front, for the session a later yes or opt-in opens. */
+                    change(now);
+                    return;
+                }
+
                 bool wasActive = tracker.Active;
                 DateTime? quietSince = change(now);
                 frameStats.Spoil();
@@ -1002,11 +1127,11 @@ namespace HintDotSdk.Core
         }
 
         private void TrackLocked(string name, Dictionary<string, object> props, DateTime now, string stack = null,
-            IList<StackFrame> frames = null)
+            IList<StackFrame> frames = null, long? dataEpoch = null)
         {
             EnsureSession(now);
             SessionSnapshot session = tracker.Current;
-            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames);
+            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames, dataEpoch);
         }
 
         private void EnsureSession(DateTime now)
@@ -1103,13 +1228,16 @@ namespace HintDotSdk.Core
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
-            string stack = null, string log = null, IList<StackFrame> frames = null)
+            string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null,
+            string text = null)
         {
             var e = new HintDotEvent
             {
+                DataEpoch = dataEpoch,
                 Stack = stack,
                 Frames = frames,
                 Log = log,
+                Text = text,
                 EventId = UuidV7.New(host.Clock.UtcNow),
                 Name = name,
                 ClientTime = at,
@@ -1117,20 +1245,14 @@ namespace HintDotSdk.Core
                 AnonId = AnonIdFor(at),
                 SessionId = sessionId,
                 Seq = seq,
-                AppVersion = config.AppVersion,
-                Platform = config.Platform,
+                AppVersion = config.AppVersion ?? string.Empty,
+                Platform = config.Platform ?? string.Empty,
                 Engine = config.Engine,
                 EngineVersion = config.EngineVersion,
                 SessionNum = state.InstallId != null ? state.SessionCount : 0,
                 Props = props,
             };
             lastEmit = host.Clock.UtcNow;
-            if (Waiting)
-            {
-                Hold(e);
-                return;
-            }
-
             queue.Append(e.ToJson(), EventQueue.IsEssential(name));
             writer?.Signal();
             Info("Queued \"" + name + "\".");
@@ -1144,23 +1266,6 @@ namespace HintDotSdk.Core
             }
         }
 
-        private void Hold(HintDotEvent e)
-        {
-            if (!EventQueue.IsEssential(e.Name) && held.Count >= MaxHeld)
-            {
-                if (!heldFullWarned)
-                {
-                    log.Warn("No consent answer yet and " + MaxHeld + " events held: later ones are dropped until the player answers.");
-                    heldFullWarned = true;
-                }
-
-                return;
-            }
-
-            held.Add(e);
-            Info("Held \"" + e.Name + "\" until the player answers.");
-        }
-
         /*
          * The anonymous id for an event at `at`. Null with an install id. A new id at the start of each UTC
          * week (the period of the server's anonymisation salt), never for an older week: a session
@@ -1168,7 +1273,7 @@ namespace HintDotSdk.Core
          */
         private string AnonIdFor(DateTime at)
         {
-            if (state.InstallId != null || Waiting)
+            if (state.InstallId != null)
             {
                 return null;
             }

@@ -154,4 +154,44 @@ namespace HintDotSdk.Core.Tests
                 : new string[0];
         }
     }
+
+    /* The client every client test uses: a game on Windows with a fixed device, writing and sending on the caller's thread. */
+    internal static class TestClients
+    {
+        public static HintDotClient Create(TempDir temp, FakeClock clock, ListLog log, FakeTransport transport,
+            HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null, string build = null,
+            string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
+            HintDotReportLevel level = HintDotReportLevel.Warnings)
+        {
+            return new HintDotClient(
+                new HintDotConfig
+                {
+                    ApiKey = "key",
+                    Endpoint = "http://localhost:8080/",
+                    Mode = mode,
+                    AppVersion = version,
+                    Build = build ?? "build-" + version,
+                    Platform = "windows",
+                    Sdk = "unity/0.1.0",
+                    Engine = "unity",
+                    EngineVersion = "6000.6.8f1",
+                    ReportLevel = level,
+                    VerboseLog = verbose,
+                    CollectFps = collectFps,
+                },
+                new HintDotHost
+                {
+                    Clock = clock,
+                    Transport = transport,
+                    DataDirectory = temp.Path,
+                    Log = log,
+                    DeviceProps = () => new Dictionary<string, object> { ["cpu"] = "Ryzen", ["ram_mb"] = 32768 },
+                    Random = new Random(1),
+                    BackgroundWrites = false,
+                    IsOnline = isOnline ?? (() => true),
+                    CrashFolder = crashFolder,
+                    WatchHangs = watchHangs,
+                });
+        }
+    }
 }

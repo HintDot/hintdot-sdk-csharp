@@ -126,6 +126,11 @@ namespace HintDotSdk.Core
                 json["session"] = session;
             }
 
+            if (state.DataEpoch.HasValue)
+            {
+                json["data_epoch"] = state.DataEpoch.Value;
+            }
+
             if (state.Levels.Count > 0)
             {
                 var levels = new Dictionary<string, object>();
@@ -176,6 +181,7 @@ namespace HintDotSdk.Core
             }
 
             state.Levels = Levels(json);
+            state.DataEpoch = json.TryGetValue("data_epoch", out object epoch) && epoch is long e ? e : (long?)null;
             return state;
         }
 

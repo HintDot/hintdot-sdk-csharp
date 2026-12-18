@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.0-rc.5
+
+- **Events go to `/v1/events`:** `HintDotClient.IngestPath` was `/api/v1/events`. The endpoint stays
+  `https://api.hintdot.com`, and the service still accepts the old path from earlier versions.
+- **Player feedback:** `HintDotClient.SendFeedback(text, category, props, attachDetails)` sends a message the player
+  wrote in the game's own form, at once. With consent, or in anonymous mode, it belongs to the session, so the
+  Feedback screen shows what the player did before it. Without consent it is still sent, as the message alone, held in
+  memory and never written to disk. The category is `bug` or `other`. With `attachDetails` the message carries the
+  game's last log lines (`AddLogLine`), every absolute path cut to its file name. At most 5 messages a minute.
+- **Paths in a crash's log:** every absolute path is cut to its file name wherever the disk is mounted
+  (`/media/<user>/…`, `/run/media/<user>/…`), not only under the usual home folders. A URL keeps its address, without
+  the query and fragment, where before it was cut to its last part.
+- **Nothing before the player answers:** full mode no longer keeps events in memory until the consent answer. They
+  are dropped, and a "yes" starts the install's first session at that moment, with `session_start` and
+  `first_launch`. `HintDotStatus.Held` and `HintDotClient.MaxHeld` are gone.
+- **No `debug` field in a batch:** the server keeps builds apart by key, one app per build kind, and never read
+  it. Development builds still send every 2 seconds.
+- **Level counts follow a data deletion:** the server names the app's data epoch in each answer, and the SDK keeps
+  it in `state.json`. After "Delete all data" in HintDot the epoch changes and the level counts start again, so the
+  first attempts after it are not replays. Level events carry the epoch they were counted for (`data_epoch`), and
+  the server drops the counts of those counted before the deletion.
+- **Focus before the answer counts:** a game unfocused or paused before the consent answer starts its first session
+  inactive at the yes, not as played.
+
 ## 0.1.0-rc.4
 
 Changes since rc.3:

@@ -90,7 +90,7 @@ namespace HintDotSdk.Core
         /// <summary>The engine's version as it reports it (<c>Application.unityVersion</c>), sent on every event.</summary>
         public string EngineVersion = string.Empty;
 
-        /// <summary>True in the Editor and development builds: hidden in reports, sent every 2 seconds.</summary>
+        /// <summary>True in the Editor and development builds: queued events are sent every 2 seconds. Stays on the device.</summary>
         public bool Debug;
 
         /// <summary>
@@ -102,7 +102,7 @@ namespace HintDotSdk.Core
         public HintDotReportLevel ReportLevel = HintDotReportLevel.Warnings;
 
         /// <summary>
-        /// True to tell <see cref="ILog.Info"/> about every event queued, held or dropped and every send's
+        /// True to tell <see cref="ILog.Info"/> about every event queued or dropped and every send's
         /// outcome, in any build. Off by default: warnings only.
         /// </summary>
         public bool VerboseLog;

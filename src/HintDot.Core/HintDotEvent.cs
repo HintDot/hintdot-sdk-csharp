@@ -7,7 +7,7 @@ namespace HintDotSdk.Core
 {
     /// <summary>
     /// One event as the SDK queues and sends it: an object of the server's
-    /// <c>POST /api/v1/events</c> <c>events</c> array.
+    /// <c>POST /v1/events</c> <c>events</c> array.
     /// </summary>
     public sealed class HintDotEvent
     {
@@ -29,16 +29,19 @@ namespace HintDotSdk.Core
         /// </summary>
         public string AnonId;
 
-        /// <summary>The SDK session the event belongs to.</summary>
+        /// <summary>
+        /// The SDK session the event belongs to. <c>null</c> only for a player's message sent without consent, and then
+        /// neither it nor <see cref="Seq"/> is sent.
+        /// </summary>
         public string SessionId;
 
         /// <summary>The event's number within its session, from 0.</summary>
         public long Seq;
 
-        /// <summary>The game's version. Empty when unknown.</summary>
+        /// <summary>The game's version. Empty when unknown. <c>null</c> is not sent.</summary>
         public string AppVersion;
 
-        /// <summary>The platform tag (<c>windows</c>, <c>macos</c>, <c>linux</c>).</summary>
+        /// <summary>The platform tag (<c>windows</c>, <c>macos</c>, <c>linux</c>). <c>null</c> is not sent.</summary>
         public string Platform;
 
         /// <summary>The game engine's name (<c>unity</c>). Empty when unknown, and then not sent.</summary>
@@ -74,6 +77,20 @@ namespace HintDotSdk.Core
         /// </summary>
         public string Log;
 
+        /// <summary>
+        /// The app's data epoch the event's level counts were made for (<see cref="SdkState.DataEpoch"/>): the server
+        /// drops the counts when the app's data was deleted since. <c>null</c> for an event without them, or before the
+        /// SDK learned one, and then not sent.
+        /// </summary>
+        public long? DataEpoch;
+
+        /// <summary>
+        /// What the player wrote, for a <see cref="FeedbackRules.EventName"/> message only, at most
+        /// <see cref="FeedbackRules.MaxTextLength"/> characters. Its presence makes the event a message on the server.
+        /// <c>null</c> for every other event, and then not sent.
+        /// </summary>
+        public string Text;
+
         /// <summary>The event as one line of JSON, without a line break.</summary>
         public string ToJson()
         {
@@ -95,13 +112,24 @@ namespace HintDotSdk.Core
                 JsonWriter.AppendString(text, AnonId);
             }
 
-            text.Append(",\"session_id\":");
-            JsonWriter.AppendString(text, SessionId);
-            text.Append(",\"seq\":").Append(Seq.ToString(CultureInfo.InvariantCulture));
-            text.Append(",\"app_version\":");
-            JsonWriter.AppendString(text, AppVersion ?? string.Empty);
-            text.Append(",\"platform\":");
-            JsonWriter.AppendString(text, Platform ?? string.Empty);
+            if (SessionId != null)
+            {
+                text.Append(",\"session_id\":");
+                JsonWriter.AppendString(text, SessionId);
+                text.Append(",\"seq\":").Append(Seq.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (AppVersion != null)
+            {
+                text.Append(",\"app_version\":");
+                JsonWriter.AppendString(text, AppVersion);
+            }
+
+            if (Platform != null)
+            {
+                text.Append(",\"platform\":");
+                JsonWriter.AppendString(text, Platform);
+            }
             if (!string.IsNullOrEmpty(Engine))
             {
                 text.Append(",\"engine\":");
@@ -117,6 +145,11 @@ namespace HintDotSdk.Core
             if (SessionNum > 0)
             {
                 text.Append(",\"session_num\":").Append(SessionNum.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (DataEpoch.HasValue)
+            {
+                text.Append(",\"data_epoch\":").Append(DataEpoch.Value.ToString(CultureInfo.InvariantCulture));
             }
 
             text.Append(",\"props\":");
@@ -147,6 +180,12 @@ namespace HintDotSdk.Core
             {
                 text.Append(",\"log\":");
                 JsonWriter.AppendString(text, Log);
+            }
+
+            if (Text != null)
+            {
+                text.Append(",\"text\":");
+                JsonWriter.AppendString(text, Text);
             }
 
             text.Append('}');

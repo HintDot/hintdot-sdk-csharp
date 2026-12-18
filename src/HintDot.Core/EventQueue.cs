@@ -89,12 +89,13 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// True for the events the size cap never drops (<c>session_start</c>, <c>session_end</c>,
-        /// <c>crash</c>): retention, session length and crashes are built from them, and they are a few
-        /// small lines a session.
+        /// <c>crash</c>, a player's <c>feedback</c>): retention, session length and crashes are built from them, a
+        /// message is what the player chose to send, and they are a few small lines a session.
         /// </summary>
         public static bool IsEssential(string name)
         {
-            return name == "session_start" || name == "session_end" || name == HintDotClient.CrashEvent;
+            return name == "session_start" || name == "session_end" || name == HintDotClient.CrashEvent
+                   || name == FeedbackRules.EventName;
         }
 
         /// <summary>
@@ -399,7 +400,7 @@ namespace HintDotSdk.Core
 
         /*
          * The time a new batch is named by: a millisecond after the newest waiting batch at the earliest. Two UUIDs of
-         * one millisecond sort at random, and a release of held events seals many batches in one, so the folder would
+         * one millisecond sort at random, and a burst of events can seal many batches in one, so the folder would
          * no longer sort by age: the size cap would drop a random batch and the sending would mix the order.
          */
         private DateTime SealTime()
@@ -887,7 +888,7 @@ namespace HintDotSdk.Core
     /// <summary>A sealed batch read for sending.</summary>
     public sealed class QueuedFile
     {
-        /// <summary>The file name inside the queue folder.</summary>
+        /// <summary>The file name inside the queue folder. <c>null</c> for an event the dispatcher holds in memory.</summary>
         public readonly string Name;
 
         /// <summary>The readable event lines, in the order they were queued. Never empty.</summary>

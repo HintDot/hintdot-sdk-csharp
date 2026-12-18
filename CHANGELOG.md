@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Events go to `/v1/events`:** `HintDotClient.IngestPath` was `/api/v1/events`. The endpoint stays
+  `https://api.hintdot.com`, and the service still accepts the old path from earlier versions.
 - **Player feedback:** `HintDotClient.SendFeedback(text, category, props, attachDetails)` sends a message the player
   wrote in the game's own form, at once. With consent, or in anonymous mode, it belongs to the session, so the
   Feedback screen shows what the player did before it. Without consent it is still sent, as the message alone, held in

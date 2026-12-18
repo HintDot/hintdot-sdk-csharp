@@ -894,7 +894,7 @@ namespace HintDotSdk.Core.Tests
 
             client.OnFocus(false);
             Assert.That(transport.Requests, Has.Count.EqualTo(2), "focus loss sends without a tick");
-            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
+            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/v1/events"));
             Assert.That(Names(transport.Events(1)), Is.EqualTo(new[] { "shop_open", "heartbeat" }));
         }
 

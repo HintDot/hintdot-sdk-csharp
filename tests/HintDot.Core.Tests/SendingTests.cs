@@ -32,7 +32,7 @@ namespace HintDotSdk.Core.Tests
         {
             return new Dispatcher(queue, transport, clock, () => online, log, new Random(1), new DispatcherSettings
             {
-                Url = "http://localhost:8080/api/v1/events",
+                Url = "http://localhost:8080/v1/events",
                 ApiKey = "key",
                 Sdk = "unity/0.1.0",
                 Interval = interval ?? TimeSpan.FromSeconds(30),
@@ -133,7 +133,7 @@ namespace HintDotSdk.Core.Tests
             Assert.That(transport.Body(1)["api_key"], Is.EqualTo("key"));
             Assert.That(transport.Body(1)["sdk"], Is.EqualTo("unity/0.1.0"));
             Assert.That(transport.Body(1).ContainsKey("debug"), Is.False, "builds are kept apart by key, not by a flag");
-            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/api/v1/events"));
+            Assert.That(transport.Requests[1].Url, Is.EqualTo("http://localhost:8080/v1/events"));
         }
 
         [Test]

@@ -7,7 +7,7 @@ namespace HintDotSdk.Core
     /// <summary>Where and how a <see cref="Dispatcher"/> sends.</summary>
     public sealed class DispatcherSettings
     {
-        /// <summary>The ingestion URL, <c>…/api/v1/events</c>.</summary>
+        /// <summary>The ingestion URL, <c>…/v1/events</c>.</summary>
         public string Url;
 
         /// <summary>The app's ingestion key.</summary>

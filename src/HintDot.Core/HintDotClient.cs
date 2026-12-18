@@ -34,7 +34,7 @@ namespace HintDotSdk.Core
     public sealed class HintDotClient : IDisposable
     {
         /// <summary>The ingestion path under <see cref="HintDotConfig.Endpoint"/>.</summary>
-        public const string IngestPath = "/api/v1/events";
+        public const string IngestPath = "/v1/events";
 
         /// <summary>How often the open session is saved for recovery after a crash.</summary>
         public static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(10);

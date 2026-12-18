@@ -7,7 +7,7 @@ namespace HintDotSdk.Core
 {
     /// <summary>
     /// One event as the SDK queues and sends it: an object of the server's
-    /// <c>POST /api/v1/events</c> <c>events</c> array.
+    /// <c>POST /v1/events</c> <c>events</c> array.
     /// </summary>
     public sealed class HintDotEvent
     {

@@ -62,6 +62,9 @@ namespace HintDotSdk.Core
         /* Kept across a request in flight, a backoff and going offline, so the answer's interval cannot drop it. */
         private bool flushRequested;
 
+        /* Messages held in memory only (Hold), oldest first. Each goes in a request of its own, before the queue. */
+        private readonly List<string> held = new List<string>();
+
         /// <param name="queue">the batches to send</param>
         /// <param name="transport">sends a request</param>
         /// <param name="clock">the device time for <c>sent_at</c>, the interval and the backoff</param>
@@ -110,19 +113,25 @@ namespace HintDotSdk.Core
             }
         }
 
+        /// <summary>The most events <see cref="Hold"/> keeps. A further one drops the oldest.</summary>
+        public const int MaxHeld = 50;
+
         /// <summary>
         /// Starts an attempt when one is due: the interval has passed or <see cref="Flush"/> was
-        /// called, no backoff is running, no request is in flight, and the device is online. Seals the
-        /// batch being filled first, so the newest events go too.
+        /// called, no backoff is running, no request is in flight, and the device is online. An event held in
+        /// memory (<see cref="Hold"/>) goes first, alone. Else seals the batch being filled, so the newest events go
+        /// too, and sends the oldest batch.
         /// </summary>
-        public void Tick()
+        /// <param name="heldOnly">true to send only what <see cref="Hold"/> keeps and leave the queue alone</param>
+        public void Tick(bool heldOnly = false)
         {
             QueuedFile file;
             string body;
             lock (gate)
             {
                 DateTime now = clock.UtcNow;
-                if (inFlight || stopped || now < backoffUntil || (now < nextLook && !flushRequested))
+                if (inFlight || stopped || now < backoffUntil || (now < nextLook && !flushRequested)
+                    || (heldOnly && held.Count == 0))
                 {
                     return;
                 }
@@ -143,11 +152,19 @@ namespace HintDotSdk.Core
                 /* Asked for and now answered: the queue is looked at, whatever the outcome. */
                 flushRequested = false;
 
-                queue.Seal();
-                file = queue.Oldest();
-                if (file == null)
+                if (held.Count > 0)
                 {
-                    return;
+                    /* A held event has no file: the null name tells the answer to take it out of memory. */
+                    file = new QueuedFile(null, new[] { held[0] });
+                }
+                else
+                {
+                    queue.Seal();
+                    file = queue.Oldest();
+                    if (file == null)
+                    {
+                        return;
+                    }
                 }
 
                 body = Body(file, now);
@@ -170,7 +187,31 @@ namespace HintDotSdk.Core
             }
         }
 
-        /// <summary>Forgets the backoff and a pending <see cref="Flush"/>: the queue was cleared, there is nothing to send.</summary>
+        /// <summary>
+        /// Keeps one event line in memory only, never on disk, and sends it at the next <see cref="Tick"/> that may
+        /// send, before the queue. A failed send keeps it for the next try while the game runs. Past
+        /// <see cref="MaxHeld"/> the oldest is dropped with a warning.
+        /// </summary>
+        /// <param name="json">one JSON object without line breaks (<see cref="HintDotEvent.ToJson"/>)</param>
+        public void Hold(string json)
+        {
+            lock (gate)
+            {
+                if (held.Count >= MaxHeld)
+                {
+                    held.RemoveAt(0);
+                    log.Warn("More than " + MaxHeld + " events wait in memory to be sent: the oldest was dropped.");
+                }
+
+                held.Add(json);
+                flushRequested = true;
+            }
+        }
+
+        /// <summary>
+        /// Forgets the backoff and a pending <see cref="Flush"/>: the queue was cleared, there is nothing to send. Events
+        /// held in memory (<see cref="Hold"/>) stay.
+        /// </summary>
         public void Reset()
         {
             lock (gate)
@@ -210,15 +251,15 @@ namespace HintDotSdk.Core
                         epoch = data != null && data.TryGetValue("data_epoch", out object named) && named is long n
                             ? n
                             : (long?)null;
-                        queue.Delete(file);
+                        Remove(file);
                         break;
                     case SendAction.Drop:
                         log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
                                  + result.Status + "; it was dropped.");
-                        queue.Delete(file);
+                        Remove(file);
                         break;
                     case SendAction.Split:
-                        SplitOutcome outcome = queue.Split(file);
+                        SplitOutcome outcome = file.Name == null ? SplitOutcome.SingleEvent : queue.Split(file);
                         if (outcome == SplitOutcome.Failed)
                         {
                             /* The batch stays whole: it is split at a later attempt, after a pause as for a failed send. */
@@ -237,7 +278,7 @@ namespace HintDotSdk.Core
                         if (outcome == SplitOutcome.SingleEvent)
                         {
                             log.Warn("An event is larger than the server accepts (HTTP 413); it was dropped.");
-                            queue.Delete(file);
+                            Remove(file);
                         }
 
                         break;
@@ -255,13 +296,31 @@ namespace HintDotSdk.Core
                         return null;
                 }
 
-                /* Answered: the rest of a backlog goes at the next tick, new events at the interval. */
+                /*
+                 * Answered: the rest of a backlog goes at the next tick, new events at the interval. A held event took
+                 * the attempt a flush asked for, so the queue is looked at next too.
+                 */
                 failures = 0;
                 backoffUntil = DateTime.MinValue;
-                nextLook = queue.HasSealed() ? DateTime.MinValue : now + settings.Interval;
+                nextLook = file.Name == null || held.Count > 0 || queue.HasSealed()
+                    ? DateTime.MinValue
+                    : now + settings.Interval;
             }
 
             return epoch;
+        }
+
+        /* Takes a sent or dropped batch away: a held event from memory, a queued batch from disk. Under the lock. */
+        private void Remove(QueuedFile file)
+        {
+            if (file.Name == null)
+            {
+                held.Remove(file.Lines[0]);
+            }
+            else
+            {
+                queue.Delete(file);
+            }
         }
 
         /*

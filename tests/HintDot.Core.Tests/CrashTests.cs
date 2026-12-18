@@ -257,6 +257,53 @@ A crash has been intercepted by the crash handler. For call stack and other deta
             Assert.That(CrashLog.Scrub("no path here: 12:30"), Is.EqualTo("no path here: 12:30"));
         }
 
+        /*
+         * Scenario P5: every absolute path is cut to its file name, wherever it is mounted. A URL keeps its address
+         * without the query and fragment, a file URL is cut as a path. Relative paths, dates and ratios stay. The
+         * same table is in the JS and Flutter SDKs.
+         */
+        [TestCase("/media/alice/backup/game/save.dat", "save.dat")]
+        [TestCase("/run/media/alice/SD/game/save.dat", "save.dat")]
+        [TestCase("/root/game/save.dat", "save.dat")]
+        [TestCase("/opt/games/alice/save.dat", "save.dat")]
+        [TestCase("/storage/emulated/0/Android/data/com.game/files/save.dat", "save.dat")]
+        [TestCase("/data/user/0/com.game/files/save.dat", "save.dat")]
+        [TestCase("/var/mobile/Containers/Data/Application/A1B2/Documents/save.dat", "save.dat")]
+        [TestCase("save to /Users/jane/Library/save.json", "save to save.json")]
+        [TestCase("open '/mnt/data/alice/save.dat'", "open 'save.dat'")]
+        [TestCase("at foo (/home/alice/game/main.js:12:5)", "at foo (main.js:12:5)")]
+        [TestCase("loaded C:\\Users\\Jane Doe\\Games\\a b\\Game.dll now", "loaded Game.dll now")]
+        [TestCase("D:/Games/alice/save.dat failed", "save.dat failed")]
+        [TestCase("\\\\nas\\alice\\game\\save.dat", "save.dat")]
+        [TestCase("loaded https://cdn.example.com/assets/level1.json ok", "loaded https://cdn.example.com/assets/level1.json ok")]
+        [TestCase("GET http://localhost:8080/api/v1/events failed", "GET http://localhost:8080/api/v1/events failed")]
+        [TestCase("url(https://x.com/a/b.png)", "url(https://x.com/a/b.png)")]
+        [TestCase("https://api.example.com/v1/save?token=abc123#top done", "https://api.example.com/v1/save done")]
+        [TestCase("file:///home/alice/game/index.html", "index.html")]
+        [TestCase("file:///C:/Users/alice/game/index.html?x=1", "index.html")]
+        [TestCase("GET /api/v1/events 404", "GET events 404")]
+        [TestCase("relative assets/levels/1.json and ../levels/2.json", "relative assets/levels/1.json and ../levels/2.json")]
+        [TestCase("date 12/18/2026, ratio 1/2, and/or", "date 12/18/2026, ratio 1/2, and/or")]
+        [TestCase("the root / and /tmp alone, //comment", "the root / and /tmp alone, //comment")]
+        [TestCase("no path here: 12:30", "no path here: 12:30")]
+        [TestCase("https://[::1]:5173/api?token=demo", "https://[::1]:5173/api")]
+        [TestCase("https://example.com/api?filter[]=a&token=demo", "https://example.com/api")]
+        [TestCase("url(https://x.test/a?token=demo),next()", "url(https://x.test/a),next()")]
+        [TestCase("https://x.test/a?filter=)&token=demo", "https://x.test/a")]
+        [TestCase("https://x.test/a?filter=]&token=demo", "https://x.test/a")]
+        [TestCase("(see https://x.com/a?token=1)", "(see https://x.com/a)")]
+        [TestCase("open 'https://x.com/a?t=1' now", "open 'https://x.com/a' now")]
+        [TestCase("https://x.com/a?filter='x'&token=1 done", "https://x.com/a done")]
+        [TestCase("fetch https://x.com/a?t=1 from /home/alice/x.txt", "fetch https://x.com/a from x.txt")]
+        [TestCase("copy /home/alice/source.txt to /mnt/backup/dest.txt", "copy source.txt to dest.txt")]
+        [TestCase("copy C:\\a\\src.txt to D:\\b\\dest.txt", "copy src.txt to dest.txt")]
+        [TestCase("/mnt/save:alice/slot.dat", "slot.dat")]
+        [TestCase("/Volumes/Untitled 1/game/save.dat", "save.dat")]
+        public void EveryAbsolutePathIsCutAndUrlsLoseOnlyTheirQuery(string line, string kept)
+        {
+            Assert.That(CrashLog.Scrub(line), Is.EqualTo(kept));
+        }
+
         [Test]
         public void ALogWithoutACrashOrNoLogGivesNothing()
         {

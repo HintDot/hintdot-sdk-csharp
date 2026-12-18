@@ -33,35 +33,8 @@ namespace HintDotSdk.Core.Tests
             string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
             bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings)
         {
-            return new HintDotClient(
-                new HintDotConfig
-                {
-                    ApiKey = "key",
-                    Endpoint = "http://localhost:8080/",
-                    Mode = mode,
-                    AppVersion = version,
-                    Build = build ?? "build-" + version,
-                    Platform = "windows",
-                    Sdk = "unity/0.1.0",
-                    Engine = "unity",
-                    EngineVersion = "6000.6.8f1",
-                    ReportLevel = level,
-                    VerboseLog = verbose,
-                    CollectFps = collectFps,
-                },
-                new HintDotHost
-                {
-                    Clock = clock,
-                    Transport = transport,
-                    DataDirectory = temp.Path,
-                    Log = log,
-                    DeviceProps = () => new Dictionary<string, object> { ["cpu"] = "Ryzen", ["ram_mb"] = 32768 },
-                    Random = new Random(1),
-                    BackgroundWrites = false,
-                    IsOnline = isOnline ?? (() => true),
-                    CrashFolder = crashFolder,
-                    WatchHangs = watchHangs,
-                });
+            return TestClients.Create(temp, clock, log, transport, mode, version, isOnline, build, crashFolder,
+                watchHangs, verbose, collectFps, level);
         }
 
         private List<Dictionary<string, object>> Queued(HintDotClient client)

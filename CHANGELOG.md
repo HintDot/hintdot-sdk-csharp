@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Player feedback:** `HintDotClient.SendFeedback(text, category, props, attachDetails)` sends a message the player
+  wrote in the game's own form, at once. With consent, or in anonymous mode, it belongs to the session, so the
+  Feedback screen shows what the player did before it. Without consent it is still sent, as the message alone, held in
+  memory and never written to disk. The category is `bug` or `other`. With `attachDetails` the message carries the
+  game's last log lines (`AddLogLine`), every absolute path cut to its file name. At most 5 messages a minute.
+- **Paths in a crash's log:** every absolute path is cut to its file name wherever the disk is mounted
+  (`/media/<user>/…`, `/run/media/<user>/…`), not only under the usual home folders. A URL keeps its address, without
+  the query and fragment, where before it was cut to its last part.
 - **Nothing before the player answers:** full mode no longer keeps events in memory until the consent answer. They
   are dropped, and a "yes" starts the install's first session at that moment, with `session_start` and
   `first_launch`. `HintDotStatus.Held` and `HintDotClient.MaxHeld` are gone.

@@ -44,12 +44,23 @@ namespace HintDotSdk.Core
             RegexOptions.CultureInvariant);
 
         /*
-         * An absolute Windows or POSIX path. A folder may hold spaces ("C:\Users\Jane Doe\...") as long as a
-         * separator follows. The last part ends at a space, quote or bracket, and keeps a ":123" line number.
+         * A URL or an absolute path, each only where a word starts (group 1 is what comes before it), so a
+         * relative "assets/a/b" or a date stays. A URL ("url", a scheme of two letters or more and "://") is taken up
+         * to a space here, and UrlEnd finds where it really ends. A path ("path") is a Windows drive or UNC share, or
+         * any POSIX path of two parts or more, wherever it is mounted: a list of home folders always misses one
+         * (/media/name, /run/media/name). A folder may hold spaces ("C:\Users\Jane Doe\...") as long as it does not
+         * end with one, so "a.txt to /b/c" is two paths. A Windows folder holds no ":", which Windows forbids, so
+         * "a.txt to D:\b" is two paths too. A POSIX folder may hold one and its separator is "/" only. The last part
+         * ends at a space, quote or bracket, and keeps a ":123" line number.
          */
         private static readonly Regex AbsolutePath = new Regex(
-            @"(?:[A-Za-z]:[\\/]|\\\\|/(?:Users|home|Volumes|mnt|tmp|private|var)/)(?:[^\\/\r\n'""\[\]\(\)]*[\\/])*[^\s\\/'""\[\]\(\)]*",
+            @"(^|[^A-Za-z0-9_.~/\\-])(?:(?<url>[A-Za-z][A-Za-z0-9+.-]+://[^\s<>]*)|(?<path>(?:[A-Za-z]:[\\/]|\\\\)(?:(?:[^\\/\r\n:'""\[\]()]*[^\s\\/:'""\[\]()])?[\\/])*[^\s\\/'""\[\]()]*|/[^\s\\/'""\[\]()]+/(?:(?:[^/\r\n'""\[\]()]*[^\s/'""\[\]()])?/)*[^\s\\/'""\[\]()]*))",
             RegexOptions.CultureInvariant);
+
+        private static readonly char[] QueryStart = { '?', '#' };
+
+        /* A query that holds one of these after a bracket goes on past it. */
+        private static readonly char[] QueryGoesOn = { '=', '&' };
 
         /// <summary>
         /// The crash's stack and the log lines before it from <paramref name="playerLog"/>. Both empty when
@@ -81,11 +92,75 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// <paramref name="text"/> with every absolute path cut to its last part
-        /// (<c>C:\Users\name\Game\file.cpp</c> becomes <c>file.cpp</c>).
+        /// (<c>C:\Users\name\Game\file.cpp</c> and <c>/media/name/Game/file.cpp</c> become <c>file.cpp</c>), a
+        /// <c>file://</c> URL too, and every other URL without its query and fragment, which may hold a token.
         /// </summary>
         public static string Scrub(string text)
         {
-            return string.IsNullOrEmpty(text) ? text : AbsolutePath.Replace(text, match => FileName(match.Value));
+            return string.IsNullOrEmpty(text) ? text : AbsolutePath.Replace(text, match => match.Groups[1].Value + Kept(match));
+        }
+
+        private static string Kept(Match match)
+        {
+            Group url = match.Groups["url"];
+            if (!url.Success)
+            {
+                return FileName(match.Groups["path"].Value);
+            }
+
+            int end = UrlEnd(url.Value, match.Groups[1].Value);
+            string address = url.Value.Substring(0, end);
+            int query = address.IndexOfAny(QueryStart);
+            if (query >= 0)
+            {
+                address = address.Substring(0, query);
+            }
+
+            /* What follows the URL is text again, and may hold a path. */
+            return (address.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? FileName(address) : address)
+                   + Scrub(url.Value.Substring(end));
+        }
+
+        /*
+         * Where a URL ends: at a closing bracket it did not open, so "url(...)" and "(see ...)" keep theirs, at a quote
+         * in its address, or in its query at the quote it was opened with (`before`). Brackets inside it ("[::1]",
+         * "filter[]") and other quotes in its query belong to it, so a token after them goes with the query. In the
+         * query an unopened bracket ends it only when no "=" or "&" follows ("?filter=)&token=..." goes on): a wrong
+         * guess drops text, never a token.
+         */
+        private static int UrlEnd(string url, string before)
+        {
+            int depth = 0;
+            bool query = false;
+            for (int i = 0; i < url.Length; i++)
+            {
+                char c = url[i];
+                if (c == '?' || c == '#')
+                {
+                    query = true;
+                }
+                else if (c == '(' || c == '[')
+                {
+                    depth++;
+                }
+                else if (c == ')' || c == ']')
+                {
+                    if (depth > 0)
+                    {
+                        depth--;
+                    }
+                    else if (!query || url.IndexOfAny(QueryGoesOn, i) < 0)
+                    {
+                        return i;
+                    }
+                }
+                else if ((c == '\'' || c == '"') && (!query || before == c.ToString()))
+                {
+                    return i;
+                }
+            }
+
+            return url.Length;
         }
 
         private static string[] Lines(string path)

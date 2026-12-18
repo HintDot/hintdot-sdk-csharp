@@ -18,7 +18,8 @@ namespace HintDotSdk.Core
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
     /// <see cref="Frame"/> once per rendered frame counts the frame rate.
-    /// <see cref="Track"/> and <see cref="ReportError"/> may be called from any thread. Calls before
+    /// <see cref="Track"/>, <see cref="ReportError"/>, <see cref="SendFeedback"/> and <see cref="AddLogLine"/> may be
+    /// called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
     /// </para>
     /// <para>
@@ -104,6 +105,11 @@ namespace HintDotSdk.Core
         private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
         private readonly FrameStats frameStats = new FrameStats();
+        private readonly LogTail logTail = new LogTail();
+
+        /* When this run's last messages were sent, for FeedbackRules.MaxPerMinute. */
+        private readonly Queue<DateTime> feedbackSent = new Queue<DateTime>();
+        private bool feedbackLimitWarned;
 
         private QueueWriter writer;
         private bool levelsFullWarned;
@@ -379,13 +385,14 @@ namespace HintDotSdk.Core
         /*
          * From the dispatcher, outside its lock: the server named the app's data epoch. Another than the kept one means
          * the app's data was deleted there, so the level counts start again, as for a new install. The first one an
-         * install learns is only kept: whether a deletion came before cannot be told.
+         * install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is kept:
+         * the answer was to a message sent without consent, or came after a "no" or an opt-out.
          */
         private void OnDataEpoch(long epoch)
         {
             lock (gate)
             {
-                if (state.DataEpoch == epoch)
+                if (!Collecting || state.DataEpoch == epoch)
                 {
                     return;
                 }
@@ -517,6 +524,128 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
+        /// Sends a message the player wrote in the game's own form, with the category the player picked. It goes at once,
+        /// without waiting for the send interval: a player often quits right after writing.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// With the player's consent, or in anonymous mode, it is an event of the open session like any other: it carries
+        /// the install id or the anonymous id, the session and the next number in it, and waits in the queue on disk
+        /// while offline. Without consent (full mode before the answer, after a "no", after <see cref="SetOptOut"/>) it is
+        /// still sent, because the player asked to send it, but as the message alone: no install id, anonymous id,
+        /// session or session number, and nothing else is collected because of it. Such a message is held in memory
+        /// only, never on disk, and a failed send is tried again while the game runs.
+        /// </para>
+        /// <para>
+        /// <paramref name="attachDetails"/> is the player's answer to the form's "Attach technical details" check, off
+        /// unless the player ticks it. On, the message carries the last <see cref="LogTail.MaxLength"/> characters of the
+        /// game's log (<see cref="AddLogLine"/>), every absolute path cut to its file name. Without consent it also adds
+        /// the game's version, platform and engine, which the message otherwise goes without.
+        /// </para>
+        /// <para>
+        /// Checked on the device, each with a warning and never an exception: a <c>null</c>, empty or blank text is not
+        /// sent. A text over <see cref="FeedbackRules.MaxTextLength"/> characters is sent cut. A category other than
+        /// <see cref="FeedbackRules.Bug"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
+        /// Properties that break <see cref="EventRules"/> are left out. More than <see cref="FeedbackRules.MaxPerMinute"/>
+        /// messages in a minute are dropped.
+        /// </para>
+        /// </remarks>
+        /// <param name="text">what the player wrote</param>
+        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
+        /// <param name="props">the game's own properties (the level, a save slot), may be <c>null</c>. Copied</param>
+        /// <param name="attachDetails">true when the player chose to attach technical details</param>
+        public void SendFeedback(string text, string category = null, IDictionary<string, object> props = null,
+            bool attachDetails = false)
+        {
+            lock (gate)
+            {
+                if (!Open())
+                {
+                    return;
+                }
+
+                string sent = FeedbackRules.Text(text, out bool cut);
+                if (sent == null)
+                {
+                    log.Warn("A feedback message without text is not sent.");
+                    return;
+                }
+
+                if (cut)
+                {
+                    log.Warn("A feedback message is longer than " + FeedbackRules.MaxTextLength
+                             + " characters: it is sent cut.");
+                }
+
+                if (!FeedbackRules.IsCategory(category))
+                {
+                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "' and '"
+                             + FeedbackRules.Other + "': the message is sent without a category.");
+                    category = null;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                if (!FeedbackRules.AdmitAt(feedbackSent, now))
+                {
+                    if (!feedbackLimitWarned)
+                    {
+                        log.Warn("More than " + FeedbackRules.MaxPerMinute
+                                 + " feedback messages in a minute: further ones are dropped.");
+                        feedbackLimitWarned = true;
+                    }
+
+                    return;
+                }
+
+                feedbackLimitWarned = false;
+                Dictionary<string, object> clean = FeedbackRules.Props(category, props, out string problem);
+                if (problem != null)
+                {
+                    log.Warn(problem);
+                }
+
+                string attached = attachDetails ? logTail.Text() : null;
+                if (Collecting)
+                {
+                    Wake(now);
+                    EnsureSession(now);
+                    Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
+                        log: string.IsNullOrEmpty(attached) ? null : attached, text: sent);
+                }
+                else
+                {
+                    dispatcher.Hold(new HintDotEvent
+                    {
+                        EventId = UuidV7.New(now),
+                        Name = FeedbackRules.EventName,
+                        ClientTime = now,
+                        AppVersion = attachDetails ? config.AppVersion ?? string.Empty : null,
+                        Platform = attachDetails ? config.Platform ?? string.Empty : null,
+                        Engine = attachDetails ? config.Engine : null,
+                        EngineVersion = attachDetails ? config.EngineVersion : null,
+                        Props = clean,
+                        Log = string.IsNullOrEmpty(attached) ? null : attached,
+                        Text = sent,
+                    }.ToJson());
+                    Info("Holding a feedback message sent without consent.");
+                }
+            }
+
+            dispatcher.Flush();
+        }
+
+        /// <summary>
+        /// Keeps one line of the game's log in memory for a message that attaches it (<see cref="SendFeedback"/>): the
+        /// last <see cref="LogTail.MaxLength"/> characters, every absolute path cut to its file name. Never written to
+        /// disk or sent otherwise. The engine layer feeds every line, whatever <see cref="HintDotConfig.ReportLevel"/>
+        /// sends as events.
+        /// </summary>
+        public void AddLogLine(string line)
+        {
+            logTail.Add(line);
+        }
+
+        /// <summary>
         /// Records the player's answer. It is stored, so later launches keep it. In full mode <c>true</c> gives the
         /// install a new id and starts its first session, with <c>session_start</c> and <c>first_launch</c>: nothing
         /// from before the answer is sent. After an earlier <c>false</c> it is a new install the same way.
@@ -613,43 +742,55 @@ namespace HintDotSdk.Core
         /// </summary>
         public void Tick()
         {
+            bool heldOnly;
             lock (gate)
             {
-                if (!Open() || !Collecting)
+                if (!Open())
                 {
                     return;
                 }
 
-                DateTime now = host.Clock.UtcNow;
-                hangs?.Beat(now, tracker.Active);
-                DateTime? quietSince = tracker.Advance(now);
-                if (quietSince.HasValue)
+                /* Not collecting: only a message held in memory (SendFeedback) may go. */
+                heldOnly = !Collecting;
+                if (!heldOnly)
                 {
-                    EndSession("timeout", quietSince.Value);
-                }
-
-                /* Back from a freeze: the stored session must stop saying it is frozen. */
-                if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
-                {
-                    SaveSession(now);
-                }
-
-                stallRecorded = false;
-
-                /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
-                if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
-                    && host.IsOnline())
-                {
-                    Heartbeat(true, now);
-                }
-
-                if (writer == null)
-                {
-                    queue.Persist();
+                    TickCollecting();
                 }
             }
 
-            dispatcher.Tick();
+            dispatcher.Tick(heldOnly);
+        }
+
+        /* Tick's part for a collecting SDK. Under the lock. */
+        private void TickCollecting()
+        {
+            DateTime now = host.Clock.UtcNow;
+            hangs?.Beat(now, tracker.Active);
+            DateTime? quietSince = tracker.Advance(now);
+            if (quietSince.HasValue)
+            {
+                EndSession("timeout", quietSince.Value);
+            }
+
+            /* Back from a freeze: the stored session must stop saying it is frozen. */
+            if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
+            {
+                SaveSession(now);
+            }
+
+            stallRecorded = false;
+
+            /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
+            if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
+                && host.IsOnline())
+            {
+                Heartbeat(true, now);
+            }
+
+            if (writer == null)
+            {
+                queue.Persist();
+            }
         }
 
         /// <summary>
@@ -1087,7 +1228,8 @@ namespace HintDotSdk.Core
         }
 
         private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
-            string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null)
+            string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null,
+            string text = null)
         {
             var e = new HintDotEvent
             {
@@ -1095,6 +1237,7 @@ namespace HintDotSdk.Core
                 Stack = stack,
                 Frames = frames,
                 Log = log,
+                Text = text,
                 EventId = UuidV7.New(host.Clock.UtcNow),
                 Name = name,
                 ClientTime = at,
@@ -1102,8 +1245,8 @@ namespace HintDotSdk.Core
                 AnonId = AnonIdFor(at),
                 SessionId = sessionId,
                 Seq = seq,
-                AppVersion = config.AppVersion,
-                Platform = config.Platform,
+                AppVersion = config.AppVersion ?? string.Empty,
+                Platform = config.Platform ?? string.Empty,
                 Engine = config.Engine,
                 EngineVersion = config.EngineVersion,
                 SessionNum = state.InstallId != null ? state.SessionCount : 0,

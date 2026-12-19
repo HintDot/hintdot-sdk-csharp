@@ -112,6 +112,16 @@ namespace HintDotSdk.Core
         /// frame rate. On by default: one counter per frame on the main thread.
         /// </summary>
         public bool CollectFps = true;
+
+        /// <summary>
+        /// How long <see cref="HintDotClient.Quit"/> may wait in all for the answers to what it sends through
+        /// <see cref="HintDotHost.QuitTransport"/>. Default 2 seconds. Zero or less starts the send and does not
+        /// wait. The wait ends at the last answer, so a quit on a good network is delayed by its request only.
+        /// </summary>
+        public TimeSpan QuitSendWait = DefaultQuitSendWait;
+
+        /// <summary>The default of <see cref="QuitSendWait"/>, 2 seconds.</summary>
+        public static readonly TimeSpan DefaultQuitSendWait = TimeSpan.FromSeconds(2);
     }
 
     /// <summary>
@@ -124,6 +134,13 @@ namespace HintDotSdk.Core
 
         /// <summary>Sends requests.</summary>
         public ITransport Transport;
+
+        /// <summary>
+        /// Sends what is queued when the game quits (<see cref="HintDotClient.Quit"/>), while the quitting thread
+        /// waits: it must answer off that thread (<see cref="HttpClientTransport"/>). <c>null</c> sends nothing on a
+        /// quit, and the next launch sends it.
+        /// </summary>
+        public ITransport QuitTransport;
 
         /// <summary>False while the device has no network at all (<c>internetReachability</c>).</summary>
         public Func<bool> IsOnline = () => true;

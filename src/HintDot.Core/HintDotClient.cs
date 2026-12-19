@@ -870,16 +870,27 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// Unity's <c>Application.quitting</c>: queues <c>session_end</c> (<c>reason: quit</c>) and
-        /// writes the queue to disk. The next launch sends it. Nothing is sent now, so the player's
-        /// quit is never delayed. Later calls are ignored.
+        /// writes the queue to disk. With a <see cref="HintDotHost.QuitTransport"/> it then sends the queue and
+        /// blocks the calling thread for the answers up to <see cref="HintDotConfig.QuitSendWait"/> in all
+        /// (<see cref="Dispatcher.SendOnQuit"/>). What was not stored by then the next launch sends. Cancels nothing
+        /// and needs no frames. Later calls are ignored.
         /// </summary>
         public void Quit()
+        {
+            if (Close() && host.QuitTransport != null)
+            {
+                dispatcher.SendOnQuit(host.QuitTransport, config.QuitSendWait);
+            }
+        }
+
+        /* Ends the session and writes the queue: true for the call that closed the client. */
+        private bool Close()
         {
             lock (gate)
             {
                 if (!started || closed)
                 {
-                    return;
+                    return false;
                 }
 
                 closed = true;
@@ -900,6 +911,7 @@ namespace HintDotSdk.Core
 
                 writer?.Dispose();
                 queue.Persist();
+                return true;
             }
         }
 

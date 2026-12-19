@@ -161,7 +161,7 @@ namespace HintDotSdk.Core.Tests
         public static HintDotClient Create(TempDir temp, FakeClock clock, ListLog log, FakeTransport transport,
             HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null, string build = null,
             string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
-            HintDotReportLevel level = HintDotReportLevel.Warnings)
+            HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -183,6 +183,7 @@ namespace HintDotSdk.Core.Tests
                 {
                     Clock = clock,
                     Transport = transport,
+                    QuitTransport = quitTransport,
                     DataDirectory = temp.Path,
                     Log = log,
                     DeviceProps = () => new Dictionary<string, object> { ["cpu"] = "Ryzen", ["ram_mb"] = 32768 },

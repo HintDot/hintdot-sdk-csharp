@@ -51,6 +51,9 @@ namespace HintDotSdk.Core
         private readonly object gate = new object();
 
         private bool inFlight;
+
+        /* The batch the request in flight carries, null when none: a quit does not send it again. */
+        private QueuedFile onTheWire;
         private bool stopped;
         private int failures;
         private DateTime nextLook = DateTime.MinValue;
@@ -169,9 +172,124 @@ namespace HintDotSdk.Core
 
                 body = Body(file, now);
                 inFlight = true;
+                onTheWire = file;
             }
 
             transport.Post(settings.Url, body, result => OnAnswer(file, result));
+        }
+
+        /// <summary>
+        /// Sends what is queued through <paramref name="quitTransport"/> and blocks the calling thread until the last
+        /// answer or until <paramref name="wait"/> has passed in all, whichever comes first. Events held in memory go
+        /// first, then the queue's batches oldest first, the batch being filled sealed with them. The batch a request
+        /// already carries is passed over. A batch the server stored is deleted, as is one it refused for good. A
+        /// failure, a batch too large or no answer within the bound keeps the batch and sends nothing more: the next
+        /// launch sends it, and the server drops the events it already stored. Returns at once, sending nothing,
+        /// while offline, during a backoff or after a 401. Never throws for the network.
+        /// </summary>
+        /// <remarks>
+        /// Made for a quit: it needs no frames and touches no backoff, so the dispatcher is not meant to be used after it.
+        /// An answer that comes after the bound is still applied to the queue. Thread-safe.
+        /// </remarks>
+        /// <param name="quitTransport">a transport that answers off the calling thread, as the calling thread waits</param>
+        /// <param name="wait">the bound for the whole send. Zero or less starts the first request and returns</param>
+        public void SendOnQuit(ITransport quitTransport, TimeSpan wait)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                QueuedFile file;
+                string body;
+                lock (gate)
+                {
+                    DateTime now = clock.UtcNow;
+                    if (stopped || now < backoffUntil || !isOnline())
+                    {
+                        return;
+                    }
+
+                    file = NextForQuit();
+                    if (file == null)
+                    {
+                        return;
+                    }
+
+                    body = Body(file, now);
+                }
+
+                var answered = new System.Threading.ManualResetEventSlim(false);
+                bool goOn = false;
+                var took = System.Diagnostics.Stopwatch.StartNew();
+                quitTransport.Post(settings.Url, body, result =>
+                {
+                    goOn = QuitAnswered(file, result, took.Elapsed);
+                    answered.Set();
+                });
+
+                TimeSpan left = wait - watch.Elapsed;
+                if (left <= TimeSpan.Zero || !answered.Wait(left))
+                {
+                    Info(wait <= TimeSpan.Zero
+                        ? "A quit's send went without waiting for its answer: the next launch sends the rest."
+                        : "A quit's send got no answer within "
+                          + ((long)wait.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                          + " ms: the next launch sends the rest.");
+                    return;
+                }
+
+                if (!goOn)
+                {
+                    return;
+                }
+            }
+        }
+
+        /* What a quit sends next: a held event, else the oldest batch, never the one on the wire. Under the lock. */
+        private QueuedFile NextForQuit()
+        {
+            foreach (string line in held)
+            {
+                if (onTheWire == null || onTheWire.Name != null || !ReferenceEquals(onTheWire.Lines[0], line))
+                {
+                    return new QueuedFile(null, new[] { line });
+                }
+            }
+
+            queue.Seal();
+            return queue.Oldest(onTheWire?.Name);
+        }
+
+        /*
+         * Applies the answer to a quit's request, which came `took` after the request was handed to the transport:
+         * true when the batch is gone and the next may go.
+         */
+        private bool QuitAnswered(QueuedFile file, HttpResult result, TimeSpan took)
+        {
+            string ms = ((long)took.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + " ms";
+            lock (gate)
+            {
+                SendAction action = SendPolicy.Decide(result, 1, random).Action;
+                if (action == SendAction.Delete)
+                {
+                    Info("Sent " + file.Lines.Count + " event(s) on quit: HTTP " + result.Status + " in " + ms + ".");
+                    LogRefused(file, AnswerData(result.Body));
+                    Remove(file);
+                    return true;
+                }
+
+                if (action == SendAction.Drop)
+                {
+                    log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
+                             + result.Status + "; it was dropped.");
+                    Remove(file);
+                    return true;
+                }
+
+                Info("Sending " + file.Lines.Count + " event(s) on quit failed ("
+                     + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + ") after " + ms
+                     + ": the next launch sends them.");
+                return false;
+            }
         }
 
         /// <summary>
@@ -238,6 +356,7 @@ namespace HintDotSdk.Core
             lock (gate)
             {
                 inFlight = false;
+                onTheWire = null;
                 SendDecision decision = SendPolicy.Decide(result, failures + 1, random);
                 DateTime now = clock.UtcNow;
                 lastStatus = result.Status;

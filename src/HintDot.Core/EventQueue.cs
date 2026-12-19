@@ -156,12 +156,21 @@ namespace HintDotSdk.Core
         /// </summary>
         public QueuedFile Oldest()
         {
+            return Oldest(null);
+        }
+
+        /// <summary>
+        /// As <see cref="Oldest()"/>, passing over the batch named <paramref name="except"/>: the one a request has on
+        /// the wire. <c>null</c> passes over none.
+        /// </summary>
+        public QueuedFile Oldest(string except)
+        {
             lock (gate)
             {
                 Load();
                 SweepLocked();
                 SealedFile file;
-                while ((file = sealedFiles.Find(f => IsLive(f.Name))) != null)
+                while ((file = sealedFiles.Find(f => IsLive(f.Name) && f.Name != except)) != null)
                 {
                     if (TooOld(file.Name))
                     {
@@ -192,7 +201,7 @@ namespace HintDotSdk.Core
         /// <summary>
         /// Deletes a sent or rejected batch. A batch already gone is ignored. A batch that cannot be
         /// deleted is never returned again, also after a restart unless its marker cannot be written
-        /// either. Its deletion is retried by <see cref="Oldest"/>.
+        /// either. Its deletion is retried by <see cref="Oldest()"/>.
         /// </summary>
         public void Delete(QueuedFile file)
         {

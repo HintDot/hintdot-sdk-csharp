@@ -403,5 +403,147 @@ namespace HintDotSdk.Core.Tests
             Assert.That(dispatcher.State.Stopped, Is.True);
             Assert.That(dispatcher.State.LastStatus, Is.EqualTo(401));
         }
+
+        private static string[] Ids(FakeTransport sent, int request)
+        {
+            return sent.Events(request).Select(e => (string)e["event_id"]).ToArray();
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitSendsTheQueueAndDeletesWhatWasStored()
+        {
+            for (int i = 0; i < EventQueue.MaxEventsPerFile + 20; i++)
+            {
+                Queue(i);
+            }
+
+            dispatcher.Hold("{\"event_id\":\"held\",\"name\":\"feedback\"}");
+            var quit = new FakeTransport();
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+
+            Assert.That(transport.Requests, Is.Empty, "the regular transport is not used");
+            Assert.That(quit.Requests, Has.Count.EqualTo(3));
+            Assert.That(Ids(quit, 0), Is.EqualTo(new[] { "held" }), "the held event goes first");
+            Assert.That(Ids(quit, 1), Has.Length.EqualTo(EventQueue.MaxEventsPerFile));
+            Assert.That(Ids(quit, 1)[0], Is.EqualTo("id-0"), "oldest first");
+            Assert.That(Ids(quit, 2), Has.Length.EqualTo(20), "the batch being filled goes too");
+            Assert.That(queue.Count(), Is.Zero, "each stored batch is deleted");
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitWaitsNoLongerThanTheBound()
+        {
+            for (int i = 0; i < EventQueue.MaxEventsPerFile + 20; i++)
+            {
+                Queue(i);
+            }
+
+            var quit = new FakeTransport { Deferred = true };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            dispatcher.SendOnQuit(quit, TimeSpan.FromMilliseconds(200));
+            watch.Stop();
+
+            Assert.That(watch.Elapsed, Is.GreaterThanOrEqualTo(TimeSpan.FromMilliseconds(150)), "it waited");
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(1.5)), "no longer than the bound");
+            Assert.That(quit.Requests, Has.Count.EqualTo(1), "no further batch after the bound");
+            Assert.That(queue.Count(), Is.EqualTo(EventQueue.MaxEventsPerFile + 20), "everything stays on disk");
+
+            quit.Answer(new HttpResult(202));
+            Assert.That(queue.Count(), Is.EqualTo(20), "an answer after the bound still deletes its batch");
+        }
+
+        /* Scenario N15. */
+        [TestCase(0, "A quit's send went without waiting for its answer: the next launch sends the rest.")]
+        [TestCase(200, "A quit's send got no answer within 200 ms: the next launch sends the rest.")]
+        public void TheVerboseLogSaysWhetherAQuitWaited(int waitMs, string expected)
+        {
+            dispatcher = Dispatcher(true);
+            Queue(1);
+
+            dispatcher.SendOnQuit(new FakeTransport { Deferred = true }, TimeSpan.FromMilliseconds(waitMs));
+
+            Assert.That(log.Infos, Is.EqualTo(new[] { expected }));
+        }
+
+        /* Scenario N15. */
+        [TestCase(202, @"^Sent 1 event\(s\) on quit: HTTP 202 in \d+ ms\.$")]
+        [TestCase(503, @"^Sending 1 event\(s\) on quit failed \(HTTP 503\) after \d+ ms: the next launch sends them\.$")]
+        public void TheVerboseLogSaysHowLongAQuitsAnswerTook(int status, string expected)
+        {
+            dispatcher = Dispatcher(true);
+            Queue(1);
+            var quit = new FakeTransport();
+            quit.Results.Enqueue(new HttpResult(status));
+
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+
+            Assert.That(log.Infos, Has.Count.EqualTo(1));
+            Assert.That(log.Infos[0], Does.Match(expected));
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitSkipsTheBatchOnTheWire()
+        {
+            transport.Deferred = true;
+            Queue(1);
+            dispatcher.Flush();
+            dispatcher.Tick();
+            Assert.That(transport.Requests, Has.Count.EqualTo(1));
+
+            Queue(2);
+            var quit = new FakeTransport();
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(1));
+            Assert.That(Ids(quit, 0), Is.EqualTo(new[] { "id-2" }), "the batch on the wire is not sent twice");
+            Assert.That(queue.Count(), Is.EqualTo(1), "the batch on the wire waits for its own answer");
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AFailedQuitSendKeepsTheBatchAndStops()
+        {
+            for (int i = 0; i < EventQueue.MaxEventsPerFile + 20; i++)
+            {
+                Queue(i);
+            }
+
+            var quit = new FakeTransport();
+            quit.Results.Enqueue(new HttpResult(503));
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(1), "no further batch after a failure");
+            Assert.That(queue.Count(), Is.EqualTo(EventQueue.MaxEventsPerFile + 20));
+        }
+
+        /* Scenario N16. */
+        [TestCase("offline")]
+        [TestCase("backoff")]
+        [TestCase("stopped")]
+        public void AQuitOfflineDuringABackoffOrAfterA401SendsNothing(string why)
+        {
+            Queue(1);
+            if (why == "offline")
+            {
+                online = false;
+            }
+            else
+            {
+                transport.Results.Enqueue(new HttpResult(why == "backoff" ? 503 : 401));
+                dispatcher.Tick();
+            }
+
+            Queue(2);
+            var quit = new FakeTransport { Deferred = true };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+            watch.Stop();
+
+            Assert.That(quit.Requests, Is.Empty);
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(1)), "nothing to wait for");
+        }
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends `session_end` and the
+  rest of the queue and waits for the answers up to `HintDotConfig.QuitSendWait` in all, 2 seconds by default. The wait
+  ends at the last answer. What got no answer in time stays on disk for the next launch, and the server drops what it
+  already stored. Offline, during a backoff or after a 401 the quit does not wait.
+- **`HttpClientTransport`:** a transport on `HttpClient` that answers off the calling thread, for the quit.
+- **The verbose log times a quit's send:** `Sent 1 event(s) on quit: HTTP 202 in 194 ms.` A quit that does not wait
+  says so, not "no answer within 0 ms".
+
 ## 0.1.0-rc.5
 
 - **Events go to `/v1/events`:** `HintDotClient.IngestPath` was `/api/v1/events`. The endpoint stays

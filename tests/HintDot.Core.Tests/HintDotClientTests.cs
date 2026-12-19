@@ -31,10 +31,11 @@ namespace HintDotSdk.Core.Tests
 
         private HintDotClient Client(HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null,
             string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
-            bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings)
+            bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings,
+            FakeTransport quitTransport = null)
         {
             return TestClients.Create(temp, clock, log, transport, mode, version, isOnline, build, crashFolder,
-                watchHangs, verbose, collectFps, level);
+                watchHangs, verbose, collectFps, level, quitTransport);
         }
 
         private List<Dictionary<string, object>> Queued(HintDotClient client)
@@ -1069,6 +1070,41 @@ namespace HintDotSdk.Core.Tests
             Dictionary<string, object> end = Props(events[1]);
             Assert.That(end["reason"], Is.EqualTo("quit"));
             Assert.That(end["duration_ms"], Is.EqualTo(3000L));
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitSendsTheSessionEndThroughTheQuitTransport()
+        {
+            var quit = new FakeTransport();
+            HintDotClient first = Client(HintDotMode.Anonymous, quitTransport: quit);
+            first.Start();
+            first.Track("shop_open");
+            clock.Advance(TimeSpan.FromSeconds(3));
+            first.Quit();
+
+            Assert.That(transport.Requests, Is.Empty, "the regular transport is not used");
+            Assert.That(quit.Requests, Has.Count.EqualTo(1));
+            Assert.That(Names(quit.Events(0)), Is.EqualTo(new[] { "session_start", "shop_open", "session_end" }));
+
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Assert.That(Names(Queued(next)), Is.EqualTo(new[] { "session_start" }), "the stored batch is not sent again");
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitWithoutAQuitTransportSendsNothing()
+        {
+            HintDotClient first = Client(HintDotMode.Anonymous);
+            first.Start();
+            first.Quit();
+
+            Assert.That(transport.Requests, Is.Empty);
+            HintDotClient next = Client(HintDotMode.Anonymous);
+            next.Start();
+            Assert.That(Names(Queued(next)), Is.EqualTo(new[] { "session_start", "session_end", "session_start" }),
+                "the next launch sends the end");
         }
 
         /* Scenario N13. */

@@ -15,6 +15,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag is the version in the code
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          code="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/HintDot.Core/HintDot.Core.csproj)"
+          if [ "${GITHUB_REF_NAME#v}" != "$code" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $code in the code."
+            exit 1
+          fi
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x

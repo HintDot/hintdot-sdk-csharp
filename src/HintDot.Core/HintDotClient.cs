@@ -1037,7 +1037,13 @@ namespace HintDotSdk.Core
 
             if (state.Version != null && (state.Version != config.AppVersion || BuildChanged()))
             {
-                TrackLocked("app_update", new Dictionary<string, object> { ["previous_version"] = state.Version }, now);
+                /* The build id is a GUID nobody can read, so the event says what changed instead of sending it. */
+                var props = new Dictionary<string, object>
+                {
+                    ["previous_version"] = state.Version,
+                    ["changed"] = state.Version != config.AppVersion ? "version" : "rebuild",
+                };
+                TrackLocked("app_update", props, now);
             }
 
             state.Version = config.AppVersion;

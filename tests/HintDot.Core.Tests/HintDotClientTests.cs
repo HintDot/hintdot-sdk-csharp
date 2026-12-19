@@ -682,6 +682,7 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Names(Queued(next)), Is.EqualTo(new[] { "session_start", "session_end", "session_start" }));
         }
 
+        /* Scenario U1. */
         [Test]
         public void ANewVersionIsReportedOnceWithThePreviousOne()
         {
@@ -698,20 +699,25 @@ namespace HintDotSdk.Core.Tests
             List<Dictionary<string, object>> updates = Queued(again).Where(e => (string)e["name"] == "app_update").ToList();
             Assert.That(updates, Has.Count.EqualTo(1));
             Assert.That(Props(updates[0])["previous_version"], Is.EqualTo("1.0.0"));
+            Assert.That(Props(updates[0])["changed"], Is.EqualTo("version"));
             Assert.That(updates[0]["app_version"], Is.EqualTo("1.1.0"));
         }
 
+        /* Scenario U2. */
         [Test]
         public void ANewBuildOfTheSameVersionIsAnUpdate()
         {
-            HintDotClient old = Client(HintDotMode.Anonymous, build: "a");
+            HintDotClient old = Client(HintDotMode.Anonymous, "1.0.0", build: "a");
             old.Start();
             old.Quit();
 
-            HintDotClient rebuilt = Client(HintDotMode.Anonymous, build: "b");
+            HintDotClient rebuilt = Client(HintDotMode.Anonymous, "1.0.0", build: "b");
             rebuilt.Start();
 
-            Assert.That(Names(Queued(rebuilt)).Count(name => name == "app_update"), Is.EqualTo(1));
+            List<Dictionary<string, object>> updates = Queued(rebuilt).Where(e => (string)e["name"] == "app_update").ToList();
+            Assert.That(updates, Has.Count.EqualTo(1));
+            Assert.That(Props(updates[0])["previous_version"], Is.EqualTo("1.0.0"));
+            Assert.That(Props(updates[0])["changed"], Is.EqualTo("rebuild"));
         }
 
         [Test]

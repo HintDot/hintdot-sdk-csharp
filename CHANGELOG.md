@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0-rc.7
+
+- **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).
+
 ## 0.1.0-rc.6
 
 - **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends the batch with

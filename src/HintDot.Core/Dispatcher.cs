@@ -224,10 +224,9 @@ namespace HintDotSdk.Core
 
                 var answered = new System.Threading.ManualResetEventSlim(false);
                 bool goOn = false;
-                var took = System.Diagnostics.Stopwatch.StartNew();
                 quitTransport.Post(settings.Url, body, result =>
                 {
-                    goOn = QuitAnswered(file, result, took.Elapsed);
+                    goOn = QuitAnswered(file, result);
                     answered.Set();
                 });
 
@@ -282,19 +281,15 @@ namespace HintDotSdk.Core
             return queue.Oldest(onTheWire?.Name);
         }
 
-        /*
-         * Applies the answer to a quit's request, which came `took` after the request was handed to the transport:
-         * true when the batch is gone and the next may go.
-         */
-        private bool QuitAnswered(QueuedFile file, HttpResult result, TimeSpan took)
+        /* Applies the answer to a quit's request: true when the batch is gone and the next may go. */
+        private bool QuitAnswered(QueuedFile file, HttpResult result)
         {
-            string ms = ((long)took.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + " ms";
             lock (gate)
             {
                 SendAction action = SendPolicy.Decide(result, 1, random).Action;
                 if (action == SendAction.Delete)
                 {
-                    Info("Sent " + file.Lines.Count + " event(s) on quit: HTTP " + result.Status + " in " + ms + ".");
+                    Info("Sent " + file.Lines.Count + " event(s) on quit: HTTP " + result.Status + ".");
                     LogRefused(file, AnswerData(result.Body));
                     Remove(file);
                     return true;
@@ -309,8 +304,8 @@ namespace HintDotSdk.Core
                 }
 
                 Info("Sending " + file.Lines.Count + " event(s) on quit failed ("
-                     + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + ") after " + ms
-                     + ": the next launch sends them.");
+                     + (result.Status == 0 ? "no answer" : "HTTP " + result.Status)
+                     + "): the next launch sends them.");
                 return false;
             }
         }

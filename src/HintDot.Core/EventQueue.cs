@@ -28,6 +28,11 @@ namespace HintDotSdk.Core
     /// a <c>.done</c> marker beside it says so after a restart, and the deletion is retried later. A copy
     /// (a kept batch, a split half) whose original is still on disk is never sent: the original is.
     /// </para>
+    /// <para>
+    /// <see cref="Clear"/> never lets a cleared event go. A batch being filled that it can neither delete nor empty
+    /// is kept out of sending under a <c>current.cleared</c> marker, also after a restart: new events wait in memory
+    /// until the file can be emptied.
+    /// </para>
     /// <para>Thread-safe: every member takes one lock.</para>
     /// </remarks>
     public sealed class EventQueue
@@ -50,11 +55,15 @@ namespace HintDotSdk.Core
         /* Beside a batch the queue is done with but could not delete: it is never sent again. */
         private const string DoneExtension = ".done";
 
+        /* Says current.ndjson holds events Clear could neither delete nor empty: they are never sealed or sent. */
+        private const string ClearedMarkerName = "current.cleared";
+
         private readonly string directory;
         private readonly IClock clock;
         private readonly ILog log;
         private readonly long maxBytes;
         private readonly Action<string> deleteFile;
+        private readonly Action<string> emptyFile;
         private readonly object gate = new object();
         private readonly List<string> pending = new List<string>();
         private long pendingBytes;
@@ -68,6 +77,9 @@ namespace HintDotSdk.Core
         private long currentBytes;
         private bool currentEndsCleanly;
 
+        /* current.ndjson holds cleared events (ClearedMarkerName): nothing is written to it or sealed before it is emptied. */
+        private bool currentCleared;
+
         /// <param name="directory">the queue folder. Created on the first write</param>
         /// <param name="clock">names sealed files and judges their age</param>
         /// <param name="log">told about dropped files and torn lines</param>
@@ -77,14 +89,19 @@ namespace HintDotSdk.Core
         {
         }
 
-        /* Tests pass a deleteFile that fails for chosen files, as a file another process holds open. */
-        internal EventQueue(string directory, IClock clock, ILog log, long maxBytes, Action<string> deleteFile)
+        /*
+         * Tests pass a deleteFile and an emptyFile that fail for chosen files, as a file another process holds open.
+         * Null emptyFile truncates the file.
+         */
+        internal EventQueue(string directory, IClock clock, ILog log, long maxBytes, Action<string> deleteFile,
+            Action<string> emptyFile = null)
         {
             this.directory = directory;
             this.clock = clock;
             this.log = log;
             this.maxBytes = maxBytes;
             this.deleteFile = deleteFile;
+            this.emptyFile = emptyFile ?? (path => File.WriteAllText(path, ""));
         }
 
         /// <summary>
@@ -156,12 +173,37 @@ namespace HintDotSdk.Core
         /// </summary>
         public QueuedFile Oldest()
         {
+            return Oldest(null);
+        }
+
+        /// <summary>
+        /// As <see cref="Oldest()"/>, passing over the batch named <paramref name="except"/>: the one a request has on
+        /// the wire. <c>null</c> passes over none.
+        /// </summary>
+        public QueuedFile Oldest(string except)
+        {
+            return Next(except, false);
+        }
+
+        /// <summary>
+        /// As <see cref="Oldest(string)"/>, the newest sealed batch: the one sealed last, which a quit sends first as it
+        /// holds the session's end.
+        /// </summary>
+        public QueuedFile Newest(string except)
+        {
+            return Next(except, true);
+        }
+
+        /* The oldest or the newest live batch but `except`, deleting on the way what is too old or empty. */
+        private QueuedFile Next(string except, bool newest)
+        {
             lock (gate)
             {
                 Load();
                 SweepLocked();
+                Predicate<SealedFile> live = f => IsLive(f.Name) && f.Name != except;
                 SealedFile file;
-                while ((file = sealedFiles.Find(f => IsLive(f.Name))) != null)
+                while ((file = newest ? sealedFiles.FindLast(live) : sealedFiles.Find(live)) != null)
                 {
                     if (TooOld(file.Name))
                     {
@@ -192,7 +234,7 @@ namespace HintDotSdk.Core
         /// <summary>
         /// Deletes a sent or rejected batch. A batch already gone is ignored. A batch that cannot be
         /// deleted is never returned again, also after a restart unless its marker cannot be written
-        /// either. Its deletion is retried by <see cref="Oldest"/>.
+        /// either. Its deletion is retried by <see cref="Oldest()"/>.
         /// </summary>
         public void Delete(QueuedFile file)
         {
@@ -265,7 +307,9 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// Deletes every queued event, buffered or on disk: the player said no. A file that cannot be
-        /// deleted is never sent: a batch is marked done, the batch being filled is emptied.
+        /// deleted is never sent: a batch is marked done, the batch being filled is emptied. A batch being filled
+        /// that can be neither deleted nor emptied is kept out of sending, also after a restart, and the events
+        /// queued after it wait in memory until it can be emptied.
         /// </summary>
         public void Clear()
         {
@@ -279,13 +323,18 @@ namespace HintDotSdk.Core
                 currentEndsCleanly = true;
                 if (!Directory.Exists(directory))
                 {
+                    currentCleared = false;
                     return;
                 }
 
                 string current = Path.Combine(directory, CurrentName);
-                if (File.Exists(current) && !TryDelete(current))
+                if (File.Exists(current) && !TryDelete(current) && !TryEmpty(current))
                 {
-                    EmptyCurrent(current);
+                    KeepCurrentOutLocked();
+                }
+                else
+                {
+                    ForgetClearedLocked();
                 }
 
                 foreach (SealedFile file in sealedFiles.ToArray())
@@ -326,55 +375,81 @@ namespace HintDotSdk.Core
             }
         }
 
+        /*
+         * Writes the buffered lines, sealing the batch being filled each time it holds a server batch: lines that
+         * waited in memory past one (the file could not be written) would make a batch the server refuses.
+         */
         private void PersistLocked()
         {
-            if (pending.Count == 0)
+            while (pending.Count > 0)
             {
-                return;
-            }
+                if (!CurrentIsClean())
+                {
+                    return;
+                }
 
-            var text = new StringBuilder();
-            if (!currentEndsCleanly)
-            {
-                /* The last line was torn by a crash: start a fresh line so the next event is not glued to it. */
-                text.Append('\n');
-            }
+                if (currentLines >= MaxEventsPerFile)
+                {
+                    if (!MoveCurrentLocked())
+                    {
+                        return;
+                    }
 
-            foreach (string line in pending)
-            {
-                text.Append(line).Append('\n');
-            }
+                    continue;
+                }
 
-            try
-            {
-                Directory.CreateDirectory(directory);
-                File.AppendAllText(Path.Combine(directory, CurrentName), text.ToString(), new UTF8Encoding(false));
-            }
-            catch (IOException e)
-            {
-                log.Warn("Could not write queued events, keeping them in memory: " + e.Message);
-                return;
-            }
-            catch (UnauthorizedAccessException e)
-            {
-                log.Warn("Could not write queued events, keeping them in memory: " + e.Message);
-                return;
-            }
+                int take = Math.Min(pending.Count, MaxEventsPerFile - currentLines);
+                var text = new StringBuilder();
+                long bytes = 0;
+                if (!currentEndsCleanly)
+                {
+                    /* The last line was torn by a crash: start a fresh line so the next event is not glued to it. */
+                    text.Append('\n');
+                }
 
-            currentEndsCleanly = true;
-            currentLines += pending.Count;
-            currentBytes += pendingBytes;
-            pending.Clear();
-            pendingBytes = 0;
+                for (int i = 0; i < take; i++)
+                {
+                    text.Append(pending[i]).Append('\n');
+                    bytes += Encoding.UTF8.GetByteCount(pending[i]) + 1;
+                }
+
+                try
+                {
+                    Directory.CreateDirectory(directory);
+                    File.AppendAllText(Path.Combine(directory, CurrentName), text.ToString(), new UTF8Encoding(false));
+                }
+                catch (IOException e)
+                {
+                    log.Warn("Could not write queued events, keeping them in memory: " + e.Message);
+                    return;
+                }
+                catch (UnauthorizedAccessException e)
+                {
+                    log.Warn("Could not write queued events, keeping them in memory: " + e.Message);
+                    return;
+                }
+
+                currentEndsCleanly = true;
+                currentLines += take;
+                currentBytes += bytes;
+                pending.RemoveRange(0, take);
+                pendingBytes -= bytes;
+            }
         }
 
         private void SealLocked()
         {
             Load();
             PersistLocked();
+            MoveCurrentLocked();
+        }
+
+        /* Seals current.ndjson under a new batch name: false when it holds events and could not be renamed. */
+        private bool MoveCurrentLocked()
+        {
             if (currentLines == 0)
             {
-                return;
+                return true;
             }
 
             string name = UuidV7.New(SealTime()) + Extension;
@@ -385,17 +460,18 @@ namespace HintDotSdk.Core
             catch (IOException e)
             {
                 log.Warn("Could not close a batch of queued events: " + e.Message);
-                return;
+                return false;
             }
             catch (UnauthorizedAccessException e)
             {
                 log.Warn("Could not close a batch of queued events: " + e.Message);
-                return;
+                return false;
             }
 
             InsertSealed(new SealedFile(name, currentBytes));
             currentLines = 0;
             currentBytes = 0;
+            return true;
         }
 
         /*
@@ -737,39 +813,88 @@ namespace HintDotSdk.Core
             }
         }
 
-        /* The batch being filled could not be deleted: empty it so that its events are not sent. */
-        private void EmptyCurrent(string path)
+        /* Empties a file. False when it could not be. A folder already gone counts as emptied: nothing is left in it. */
+        private bool TryEmpty(string path)
         {
             try
             {
-                File.WriteAllText(path, "");
+                emptyFile(path);
+                return true;
             }
-            catch (IOException e)
+            catch (DirectoryNotFoundException)
             {
-                CurrentNotEmptied(path, e);
-            }
-            catch (UnauthorizedAccessException e)
-            {
-                CurrentNotEmptied(path, e);
-            }
-        }
-
-        private void CurrentNotEmptied(string path, Exception e)
-        {
-            log.Warn("Could not empty " + CurrentName + ", its events stay queued: " + e.Message);
-            try
-            {
-                LoadCurrent(path, new FileInfo(path).Length);
+                return true;
             }
             catch (IOException)
             {
-                /* Unreadable too: the next event starts a fresh line, and the read skips what it cannot parse. */
-                currentEndsCleanly = false;
+                return false;
             }
             catch (UnauthorizedAccessException)
             {
-                currentEndsCleanly = false;
+                return false;
             }
+        }
+
+        private string ClearedMarkerPath => Path.Combine(directory, ClearedMarkerName);
+
+        /*
+         * current.ndjson holds events Clear could neither delete nor empty: they are never sealed or sent, new events
+         * wait in memory until it is emptied, and a marker keeps this after a restart.
+         */
+        private void KeepCurrentOutLocked()
+        {
+            currentCleared = true;
+            currentLines = 0;
+            currentBytes = 0;
+            currentEndsCleanly = true;
+            log.Warn("Could not delete or empty " + CurrentName + ": its events are never sent, and new events wait in "
+                     + "memory until it can be emptied.");
+            try
+            {
+                File.WriteAllText(ClearedMarkerPath, "");
+            }
+            catch (IOException e)
+            {
+                ClearedMarkerNotWritten(e);
+            }
+            catch (UnauthorizedAccessException e)
+            {
+                ClearedMarkerNotWritten(e);
+            }
+        }
+
+        private void ClearedMarkerNotWritten(Exception e)
+        {
+            log.Warn("Could not mark " + CurrentName + " cleared, its events may be sent after a restart: " + e.Message);
+        }
+
+        /*
+         * current.ndjson holds no cleared events: the marker goes. False, keeping the file out, while the marker cannot
+         * be deleted: the next launch would take new events written to the file for cleared ones.
+         */
+        private bool ForgetClearedLocked()
+        {
+            currentCleared = File.Exists(ClearedMarkerPath) && !TryDelete(ClearedMarkerPath);
+            return !currentCleared;
+        }
+
+        /* True when current.ndjson holds no cleared events, emptying it now if it did and can. Under the lock. */
+        private bool CurrentIsClean()
+        {
+            if (!currentCleared)
+            {
+                return true;
+            }
+
+            if (!TryEmpty(Path.Combine(directory, CurrentName)))
+            {
+                return false;
+            }
+
+            currentLines = 0;
+            currentBytes = 0;
+            currentEndsCleanly = true;
+            return ForgetClearedLocked();
         }
 
         /* False when the file is still there. A file already gone counts as deleted. */
@@ -810,13 +935,18 @@ namespace HintDotSdk.Core
                 return;
             }
 
+            /* What a "no" could not remove stays out until it can be: the marker outlives the run that wrote it. */
+            currentCleared = File.Exists(ClearedMarkerPath);
             foreach (string path in Directory.GetFiles(directory, "*" + Extension))
             {
                 string name = Path.GetFileName(path);
                 long bytes = new FileInfo(path).Length;
                 if (name == CurrentName)
                 {
-                    LoadCurrent(path, bytes);
+                    if (!currentCleared)
+                    {
+                        LoadCurrent(path, bytes);
+                    }
                 }
                 else
                 {
@@ -835,6 +965,15 @@ namespace HintDotSdk.Core
                 else
                 {
                     TryDelete(marker);
+                }
+            }
+
+            if (currentCleared)
+            {
+                string current = Path.Combine(directory, CurrentName);
+                if (!File.Exists(current) || TryDelete(current) || TryEmpty(current))
+                {
+                    ForgetClearedLocked();
                 }
             }
 

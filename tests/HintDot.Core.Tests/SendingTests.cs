@@ -508,9 +508,9 @@ namespace HintDotSdk.Core.Tests
         }
 
         /* Scenario N15. */
-        [TestCase(202, @"^Sent 1 event\(s\) on quit: HTTP 202 in \d+ ms\.$")]
-        [TestCase(503, @"^Sending 1 event\(s\) on quit failed \(HTTP 503\) after \d+ ms: the next launch sends them\.$")]
-        public void TheVerboseLogSaysHowLongAQuitsAnswerTook(int status, string expected)
+        [TestCase(202, "Sent 1 event(s) on quit: HTTP 202.")]
+        [TestCase(503, "Sending 1 event(s) on quit failed (HTTP 503): the next launch sends them.")]
+        public void TheVerboseLogSaysHowAQuitsSendEnded(int status, string expected)
         {
             dispatcher = Dispatcher(true);
             Queue(1);
@@ -519,8 +519,7 @@ namespace HintDotSdk.Core.Tests
 
             dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
 
-            Assert.That(log.Infos, Has.Count.EqualTo(1));
-            Assert.That(log.Infos[0], Does.Match(expected));
+            Assert.That(log.Infos, Is.EqualTo(new[] { expected }));
         }
 
         /* Scenario N15. */

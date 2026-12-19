@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The verbose log no longer times a quit's send:** `Sent 1 event(s) on quit: HTTP 202.`
+- **`app_update` says what changed:** its new property `changed` is `version` or `rebuild`. A new build of the same
+  version showed `previous_version` equal to the current one and read as a mistake.
+
 ## 0.1.0-rc.6
 
 - **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends the batch with

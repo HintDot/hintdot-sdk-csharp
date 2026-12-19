@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.6
 
 - **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends the batch with
   `session_end` first, then the player's messages held in memory, then the rest of the queue oldest first, and waits for

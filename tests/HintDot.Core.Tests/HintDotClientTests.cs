@@ -32,10 +32,37 @@ namespace HintDotSdk.Core.Tests
         private HintDotClient Client(HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null,
             string build = null, string crashFolder = null, bool watchHangs = false, bool verbose = false,
             bool collectFps = true, HintDotReportLevel level = HintDotReportLevel.Warnings,
-            FakeTransport quitTransport = null)
+            FakeTransport quitTransport = null, Func<string, EventQueue> makeQueue = null)
         {
             return TestClients.Create(temp, clock, log, transport, mode, version, isOnline, build, crashFolder,
-                watchHangs, verbose, collectFps, level, quitTransport);
+                watchHangs, verbose, collectFps, level, quitTransport, makeQueue);
+        }
+
+        /* Queue files another process holds open: deleting and emptying them fails. */
+        private readonly HashSet<string> blocked = new HashSet<string>(StringComparer.Ordinal);
+
+        private void FailIfBlocked(string path)
+        {
+            if (blocked.Contains(Path.GetFileName(path)))
+            {
+                throw new IOException("The file is used by another process.");
+            }
+        }
+
+        /* A queue whose files in `blocked` can be neither deleted nor emptied. */
+        private Func<string, EventQueue> Blockable()
+        {
+            return folder => new EventQueue(folder, clock, log, EventQueue.DefaultMaxBytes,
+                path =>
+                {
+                    FailIfBlocked(path);
+                    File.Delete(path);
+                },
+                path =>
+                {
+                    FailIfBlocked(path);
+                    File.WriteAllText(path, "");
+                });
         }
 
         private List<Dictionary<string, object>> Queued(HintDotClient client)
@@ -1105,6 +1132,91 @@ namespace HintDotSdk.Core.Tests
             next.Start();
             Assert.That(Names(Queued(next)), Is.EqualTo(new[] { "session_start", "session_end", "session_start" }),
                 "the next launch sends the end");
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitSendsTheSessionEndFirst()
+        {
+            var quit = new FakeTransport();
+            HintDotClient client = Client(HintDotMode.Anonymous, quitTransport: quit);
+            client.Start();
+            for (int i = 0; i < EventQueue.MaxEventsPerFile + 50; i++)
+            {
+                client.Track("click");
+            }
+
+            client.Quit();
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(2));
+            Assert.That(Names(quit.Events(0)).Last(), Is.EqualTo("session_end"), "the batch with the end goes first");
+            Assert.That(Names(quit.Events(1)).First(), Is.EqualTo("session_start"), "then the oldest");
+        }
+
+        /* Scenario N16. */
+        [Test]
+        public void AQuitAfterANoSendsNothingQueued()
+        {
+            var quit = new FakeTransport();
+            HintDotClient client = Client(HintDotMode.Full, quitTransport: quit, makeQueue: Blockable());
+            client.Start();
+            client.SetConsent(true);
+            client.Track("before_no");
+            client.Queue.Persist();
+            blocked.Add("current.ndjson");
+            client.SetConsent(false);
+            blocked.Clear();
+            client.SendFeedback("The door does not open.");
+
+            client.Quit();
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(1), "only the player's message");
+            Assert.That(Names(quit.Events(0)), Is.EqualTo(new[] { "feedback" }));
+        }
+
+        /* Scenario Q9g. */
+        [Test]
+        public void AYesAfterANoThatCouldNotEmptyTheQueueSendsNothingOld()
+        {
+            HintDotClient client = Client(HintDotMode.Full, makeQueue: Blockable());
+            client.Start();
+            client.SetConsent(true);
+            client.Track("before_no");
+            client.Queue.Persist();
+            blocked.Add("current.ndjson");
+            client.SetConsent(false);
+            blocked.Clear();
+
+            client.SetConsent(true);
+            client.Track("after_yes");
+
+            Assert.That(Names(Queued(client)), Is.EqualTo(new[] { "session_start", "first_launch", "after_yes" }));
+        }
+
+        /* Scenario Q9g. */
+        [Test]
+        public void AYesStoredAfterANoThatCouldNotEmptyTheQueueSendsNothingOldAfterARestart()
+        {
+            HintDotClient first = Client(HintDotMode.Full, makeQueue: Blockable());
+            first.Start();
+            first.SetConsent(true);
+            first.Track("before_no");
+            first.Queue.Persist();
+            string oldInstall = (string)Queued(first)[0]["install_id"];
+            blocked.Add("current.ndjson");
+            first.SetConsent(false);
+            first.SetConsent(true);
+            first.Track("after_yes");
+            first.Quit();
+            blocked.Clear();
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(Names(events), Does.Not.Contain("before_no"));
+            Assert.That(events.Select(e => e.TryGetValue("install_id", out object id) ? id : null),
+                Has.None.EqualTo(oldInstall), "nothing of the withdrawn install");
         }
 
         /* Scenario N13. */

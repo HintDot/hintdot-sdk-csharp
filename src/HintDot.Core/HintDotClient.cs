@@ -128,6 +128,12 @@ namespace HintDotSdk.Core
 
         /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
         public HintDotClient(HintDotConfig config, HintDotHost host)
+            : this(config, host, null)
+        {
+        }
+
+        /* Tests pass makeQueue, given the queue folder, for a queue whose files fail as chosen. Null: the real one. */
+        internal HintDotClient(HintDotConfig config, HintDotHost host, Func<string, EventQueue> makeQueue)
         {
             if (config == null || string.IsNullOrEmpty(config.ApiKey) || string.IsNullOrEmpty(config.Endpoint))
             {
@@ -144,7 +150,8 @@ namespace HintDotSdk.Core
             log = host.Log ?? NullLog.Instance;
             Directory = Path.Combine(host.DataDirectory, "hintdot", KeyHash(config.ApiKey));
             store = new StateStore(Directory, log);
-            queue = new EventQueue(Path.Combine(Directory, "queue"), host.Clock, log);
+            string queueFolder = Path.Combine(Directory, "queue");
+            queue = makeQueue != null ? makeQueue(queueFolder) : new EventQueue(queueFolder, host.Clock, log);
             dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
                 new DispatcherSettings
                 {
@@ -872,27 +879,30 @@ namespace HintDotSdk.Core
         /// Unity's <c>Application.quitting</c>: queues <c>session_end</c> (<c>reason: quit</c>) and
         /// writes the queue to disk. With a <see cref="HintDotHost.QuitTransport"/> it then sends the queue and
         /// blocks the calling thread for the answers up to <see cref="HintDotConfig.QuitSendWait"/> in all
-        /// (<see cref="Dispatcher.SendOnQuit"/>). What was not stored by then the next launch sends. Cancels nothing
-        /// and needs no frames. Later calls are ignored.
+        /// (<see cref="Dispatcher.SendOnQuit"/>). Without consent or after an opt-out only the player's messages held in
+        /// memory (<see cref="SendFeedback"/>) are sent, never the queue. What was not stored by then the next launch
+        /// sends. Cancels nothing and needs no frames. Later calls are ignored.
         /// </summary>
         public void Quit()
         {
-            if (Close() && host.QuitTransport != null)
+            if (Close(out bool collecting) && host.QuitTransport != null)
             {
-                dispatcher.SendOnQuit(host.QuitTransport, config.QuitSendWait);
+                dispatcher.SendOnQuit(host.QuitTransport, config.QuitSendWait, heldOnly: !collecting);
             }
         }
 
-        /* Ends the session and writes the queue: true for the call that closed the client. */
-        private bool Close()
+        /* Ends the session and writes the queue: true for the call that closed the client, with whether it collected. */
+        private bool Close(out bool collecting)
         {
             lock (gate)
             {
+                collecting = false;
                 if (!started || closed)
                 {
                     return false;
                 }
 
+                collecting = Collecting;
                 closed = true;
                 hangs?.Dispose();
                 if (tracker.Current != null)

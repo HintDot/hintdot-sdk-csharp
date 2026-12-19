@@ -180,9 +180,10 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// Sends what is queued through <paramref name="quitTransport"/> and blocks the calling thread until the last
-        /// answer or until <paramref name="wait"/> has passed in all, whichever comes first. Events held in memory go
-        /// first, then the queue's batches oldest first, the batch being filled sealed with them. The batch a request
-        /// already carries is passed over. A batch the server stored is deleted, as is one it refused for good. A
+        /// answer or until <paramref name="wait"/> has passed in all, whichever comes first. The batch being filled is
+        /// sealed and goes first, as it holds the session's end, then the events held in memory, which live there only,
+        /// then the other batches oldest first. The batch a request already carries is passed over. With
+        /// <paramref name="heldOnly"/> only the events held in memory go: the player did not consent. A batch the server stored is deleted, as is one it refused for good. A
         /// failure, a batch too large or no answer within the bound keeps the batch and sends nothing more: the next
         /// launch sends it, and the server drops the events it already stored. Returns at once, sending nothing,
         /// while offline, during a backoff or after a 401. Never throws for the network.
@@ -193,9 +194,12 @@ namespace HintDotSdk.Core
         /// </remarks>
         /// <param name="quitTransport">a transport that answers off the calling thread, as the calling thread waits</param>
         /// <param name="wait">the bound for the whole send. Zero or less starts the first request and returns</param>
-        public void SendOnQuit(ITransport quitTransport, TimeSpan wait)
+        /// <param name="heldOnly">true to send only what <see cref="Hold"/> keeps and leave the queue alone</param>
+        public void SendOnQuit(ITransport quitTransport, TimeSpan wait, bool heldOnly = false)
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            /* Once: after it the next newest batch is no end, and the oldest go before it. */
+            bool newestFirst = !heldOnly;
             while (true)
             {
                 QueuedFile file;
@@ -208,7 +212,8 @@ namespace HintDotSdk.Core
                         return;
                     }
 
-                    file = NextForQuit();
+                    file = NextForQuit(heldOnly, newestFirst);
+                    newestFirst = false;
                     if (file == null)
                     {
                         return;
@@ -244,15 +249,33 @@ namespace HintDotSdk.Core
             }
         }
 
-        /* What a quit sends next: a held event, else the oldest batch, never the one on the wire. Under the lock. */
-        private QueuedFile NextForQuit()
+        /*
+         * What a quit sends next, never the one on the wire: the newest batch when `newest`, else a held event, else
+         * the oldest batch unless `heldOnly`. Under the lock.
+         */
+        private QueuedFile NextForQuit(bool heldOnly, bool newest)
         {
+            if (newest)
+            {
+                queue.Seal();
+                QueuedFile last = queue.Newest(onTheWire?.Name);
+                if (last != null)
+                {
+                    return last;
+                }
+            }
+
             foreach (string line in held)
             {
                 if (onTheWire == null || onTheWire.Name != null || !ReferenceEquals(onTheWire.Lines[0], line))
                 {
                     return new QueuedFile(null, new[] { line });
                 }
+            }
+
+            if (heldOnly)
+            {
+                return null;
             }
 
             queue.Seal();

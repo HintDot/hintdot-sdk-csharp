@@ -424,11 +424,50 @@ namespace HintDotSdk.Core.Tests
 
             Assert.That(transport.Requests, Is.Empty, "the regular transport is not used");
             Assert.That(quit.Requests, Has.Count.EqualTo(3));
-            Assert.That(Ids(quit, 0), Is.EqualTo(new[] { "held" }), "the held event goes first");
-            Assert.That(Ids(quit, 1), Has.Length.EqualTo(EventQueue.MaxEventsPerFile));
-            Assert.That(Ids(quit, 1)[0], Is.EqualTo("id-0"), "oldest first");
-            Assert.That(Ids(quit, 2), Has.Length.EqualTo(20), "the batch being filled goes too");
+            Assert.That(Ids(quit, 0), Has.Length.EqualTo(20), "the batch being filled first: it holds the session's end");
+            Assert.That(Ids(quit, 1), Is.EqualTo(new[] { "held" }), "then the held event, which lives in memory only");
+            Assert.That(Ids(quit, 2), Has.Length.EqualTo(EventQueue.MaxEventsPerFile));
+            Assert.That(Ids(quit, 2)[0], Is.EqualTo("id-0"), "then the others");
             Assert.That(queue.Count(), Is.Zero, "each stored batch is deleted");
+        }
+
+        /* Scenario N15. */
+        [Test]
+        public void AQuitSendsTheNewestBatchOnceThenTheOldest()
+        {
+            for (int i = 0; i < 2 * EventQueue.MaxEventsPerFile + 20; i++)
+            {
+                Queue(i);
+            }
+
+            var quit = new FakeTransport();
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2));
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(3));
+            Assert.That(Ids(quit, 0)[0], Is.EqualTo("id-200"), "the batch sealed at the quit first");
+            Assert.That(Ids(quit, 1)[0], Is.EqualTo("id-0"), "then the oldest, not the next newest");
+            Assert.That(Ids(quit, 2)[0], Is.EqualTo("id-100"));
+        }
+
+        /* Scenario N16. */
+        [Test]
+        public void AQuitWithoutConsentSendsOnlyTheHeldMessages()
+        {
+            Queue(1);
+            dispatcher.Hold("{\"event_id\":\"held\",\"name\":\"feedback\"}");
+            var quit = new FakeTransport();
+
+            dispatcher.SendOnQuit(quit, TimeSpan.FromSeconds(2), heldOnly: true);
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(1));
+            Assert.That(Ids(quit, 0), Is.EqualTo(new[] { "held" }));
+            Assert.That(queue.Count(), Is.EqualTo(1), "the queue is left alone");
+
+            var none = new FakeTransport { Deferred = true };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            dispatcher.SendOnQuit(none, TimeSpan.FromSeconds(2), heldOnly: true);
+            Assert.That(none.Requests, Is.Empty, "nothing held: nothing sent");
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(1)), "nothing to wait for");
         }
 
         /* Scenario N15. */
@@ -451,7 +490,8 @@ namespace HintDotSdk.Core.Tests
             Assert.That(queue.Count(), Is.EqualTo(EventQueue.MaxEventsPerFile + 20), "everything stays on disk");
 
             quit.Answer(new HttpResult(202));
-            Assert.That(queue.Count(), Is.EqualTo(20), "an answer after the bound still deletes its batch");
+            Assert.That(queue.Count(), Is.EqualTo(EventQueue.MaxEventsPerFile),
+                "an answer after the bound still deletes its batch, the newest");
         }
 
         /* Scenario N15. */

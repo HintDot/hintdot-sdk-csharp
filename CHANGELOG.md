@@ -2,10 +2,17 @@
 
 ## Unreleased
 
-- **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends `session_end` and the
-  rest of the queue and waits for the answers up to `HintDotConfig.QuitSendWait` in all, 2 seconds by default. The wait
-  ends at the last answer. What got no answer in time stays on disk for the next launch, and the server drops what it
-  already stored. Offline, during a backoff or after a 401 the quit does not wait.
+- **A quit sends what is queued:** with `HintDotHost.QuitTransport` set, `HintDotClient.Quit` sends the batch with
+  `session_end` first, then the player's messages held in memory, then the rest of the queue oldest first, and waits for
+  the answers up to `HintDotConfig.QuitSendWait` in all, 2 seconds by default. The wait ends at the last answer. What got
+  no answer in time stays on disk for the next launch, and the server drops what it already stored. Offline, during a
+  backoff or after a 401 the quit does not wait. Without consent or after an opt-out it sends only the player's
+  messages.
+- **A "no" never lets its events go when the queue's file is held open:** a batch being filled that a "no" or an opt-out
+  can neither delete nor empty is kept out of sending under a `current.cleared` marker, also after a restart and a later
+  "yes". New events wait in memory until the file can be emptied.
+- **A batch never holds more events than the server accepts** when events waited in memory because the queue's file
+  could not be written: they are written as several batches. One batch of them all was refused and dropped.
 - **`HttpClientTransport`:** a transport on `HttpClient` that answers off the calling thread, for the quit.
 - **The verbose log times a quit's send:** `Sent 1 event(s) on quit: HTTP 202 in 194 ms.` A quit that does not wait
   says so, not "no answer within 0 ms".

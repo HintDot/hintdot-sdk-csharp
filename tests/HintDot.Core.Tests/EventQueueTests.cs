@@ -22,6 +22,7 @@ namespace HintDotSdk.Core.Tests
             log = new ListLog();
             dir = Path.Combine(temp.Path, "queue");
             held.Clear();
+            locked.Clear();
         }
 
         /* Files another process holds open: deleting them fails, writing other files does not. */
@@ -37,9 +38,22 @@ namespace HintDotSdk.Core.Tests
             File.Delete(path);
         }
 
+        /* Files another process holds open for writing too: emptying them fails as well. */
+        private readonly HashSet<string> locked = new HashSet<string>(StringComparer.Ordinal);
+
+        private void EmptyUnlessLocked(string path)
+        {
+            if (locked.Contains(Path.GetFileName(path)))
+            {
+                throw new IOException("The file is used by another process.");
+            }
+
+            File.WriteAllText(path, "");
+        }
+
         private EventQueue Queue(long maxBytes = EventQueue.DefaultMaxBytes)
         {
-            return new EventQueue(dir, clock, log, maxBytes, DeleteUnlessHeld);
+            return new EventQueue(dir, clock, log, maxBytes, DeleteUnlessHeld, EmptyUnlessLocked);
         }
 
         /* Sends everything the queue holds, the way the dispatcher does, and returns the lines in sending order. */
@@ -606,6 +620,103 @@ namespace HintDotSdk.Core.Tests
             EventQueue reopened = Queue();
             Assert.That(reopened.Count(), Is.Zero, "a reopened queue sends nothing either");
             Assert.That(Drain(reopened), Is.Empty);
+        }
+
+        /* Scenario Q9g: a batch being filled that a "no" can neither delete nor empty is never sent. */
+        [Test]
+        public void AClearedBatchBeingFilledThatCannotBeEmptiedIsNeverSent()
+        {
+            EventQueue queue = Queue();
+            queue.Append(Line(1), false);
+            queue.Persist();
+            held.Add("current.ndjson");
+            locked.Add("current.ndjson");
+
+            queue.Clear();
+
+            Assert.That(queue.Count(), Is.Zero);
+            Assert.That(Drain(queue), Is.Empty, "never sealed");
+            queue.Append(Line(2), false);
+            Assert.That(Drain(queue), Is.Empty, "a new event is not written after the old ones");
+            Assert.That(queue.Count(), Is.EqualTo(1), "it waits in memory");
+
+            held.Clear();
+            locked.Clear();
+            Assert.That(Drain(queue), Is.EqualTo(new[] { Line(2) }), "the file is emptied first, then written");
+            Assert.That(File.Exists(Path.Combine(dir, "current.cleared")), Is.False, "the marker goes with the old events");
+        }
+
+        /* Scenario Q2: events that waited in memory past a batch are written as several batches. */
+        [Test]
+        public void EventsKeptInMemoryPastABatchAreWrittenAsSeveralBatches()
+        {
+            EventQueue queue = Queue();
+            queue.Append(Line(0), false);
+            queue.Persist();
+            held.Add("current.ndjson");
+            locked.Add("current.ndjson");
+            queue.Clear();
+            for (int i = 1; i <= EventQueue.MaxEventsPerFile + 50; i++)
+            {
+                queue.Append(Line(i), false);
+            }
+
+            held.Clear();
+            locked.Clear();
+            queue.Seal();
+
+            string[] files = QueueFiles.Sealed(dir);
+            Assert.That(files, Has.Length.EqualTo(2));
+            Assert.That(File.ReadAllLines(Path.Combine(dir, files[0])), Has.Length.EqualTo(EventQueue.MaxEventsPerFile));
+            Assert.That(File.ReadAllLines(Path.Combine(dir, files[1])), Has.Length.EqualTo(50));
+            Assert.That(Drain(queue), Is.EqualTo(Enumerable.Range(1, EventQueue.MaxEventsPerFile + 50).Select(Line)));
+        }
+
+        /* Scenario Q9g: nothing is written after the cleared events while their marker cannot be deleted. */
+        [Test]
+        public void NothingIsWrittenWhileTheClearedMarkerStays()
+        {
+            EventQueue queue = Queue();
+            queue.Append(Line(1), false);
+            queue.Persist();
+            held.Add("current.ndjson");
+            locked.Add("current.ndjson");
+            queue.Clear();
+            held.Clear();
+            locked.Clear();
+            held.Add("current.cleared");
+
+            queue.Append(Line(2), false);
+            queue.Persist();
+
+            Assert.That(File.ReadAllText(Path.Combine(dir, "current.ndjson")), Is.Empty,
+                "a restart would take what is written now for cleared events");
+            Assert.That(queue.Count(), Is.EqualTo(1), "it waits in memory");
+            held.Clear();
+            Assert.That(Drain(queue), Is.EqualTo(new[] { Line(2) }));
+        }
+
+        /* Scenario Q9g: the marker keeps the batch being filled out of sending after a restart. */
+        [Test]
+        public void AClearedBatchBeingFilledStaysOutAfterARestart()
+        {
+            EventQueue queue = Queue();
+            queue.Append(Line(1), false);
+            queue.Persist();
+            held.Add("current.ndjson");
+            locked.Add("current.ndjson");
+            queue.Clear();
+
+            EventQueue reopened = Queue();
+            Assert.That(reopened.Count(), Is.Zero);
+            Assert.That(Drain(reopened), Is.Empty, "still neither deleted nor emptied: never sent");
+
+            held.Clear();
+            locked.Clear();
+            EventQueue later = Queue();
+            later.Append(Line(2), false);
+            Assert.That(Drain(later), Is.EqualTo(new[] { Line(2) }));
+            Assert.That(File.Exists(Path.Combine(dir, "current.cleared")), Is.False, "the marker goes with the old events");
         }
     }
 }

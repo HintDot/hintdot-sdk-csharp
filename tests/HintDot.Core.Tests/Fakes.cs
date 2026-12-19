@@ -161,7 +161,8 @@ namespace HintDotSdk.Core.Tests
         public static HintDotClient Create(TempDir temp, FakeClock clock, ListLog log, FakeTransport transport,
             HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null, string build = null,
             string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
-            HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null)
+            HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null,
+            Func<string, EventQueue> makeQueue = null)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -192,7 +193,8 @@ namespace HintDotSdk.Core.Tests
                     IsOnline = isOnline ?? (() => true),
                     CrashFolder = crashFolder,
                     WatchHangs = watchHangs,
-                });
+                },
+                makeQueue);
         }
     }
 }

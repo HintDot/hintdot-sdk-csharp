@@ -11,7 +11,7 @@
     <Nullable>disable</Nullable>
     <AssemblyName>HintDot.Core</AssemblyName>
     <RootNamespace>HintDotSdk.Core</RootNamespace>
-    <Version>0.1.0-rc.6</Version>
+    <Version>0.1.0-rc.7</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- A portable PDB next to the DLL: Unity's debugger and stack traces read it. -->

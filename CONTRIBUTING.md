@@ -21,6 +21,8 @@ agreed on:
 - keeps the public calls from throwing: analytics never breaks the game or app
 - adds no third-party dependency
 - comes with tests, and the existing tests pass
+- is made of small commits, each with a message that says what it changes
+- says how much of it an AI tool wrote: nothing, autocomplete or research you led, or most of the code
 - has every commit signed off (`git commit -s`), which certifies the
   [Developer Certificate of Origin](https://developercertificate.org/): you wrote the change or have
   the right to submit it under this repository's license.

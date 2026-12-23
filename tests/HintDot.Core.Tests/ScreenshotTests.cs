@@ -204,8 +204,8 @@ namespace HintDotSdk.Core.Tests
             Assert.That(transport.Uploads, Has.Count.EqualTo(3), "the 201 ended it");
         }
 
-        /* Scenario P14: 409 ends it quietly, 400, 404 and 413 drop it with a warning, 401 stops. */
-        [TestCase(409, false)]
+        /* Scenario P14: 409 (the app's settings or the player's day), 400, 404 and 413 drop it with a warning, 401 stops. */
+        [TestCase(409, true)]
         [TestCase(400, true)]
         [TestCase(404, true)]
         [TestCase(413, true)]
@@ -300,7 +300,7 @@ namespace HintDotSdk.Core.Tests
                 client.SendFeedback("message " + i, attachScreenshot: true);
             }
 
-            Assert.That(Files(client), Has.Length.EqualTo(ScreenshotUploads.MaxWaiting));
+            Assert.That(Files(client), Has.Length.EqualTo(AttachmentUploads.MaxScreenshots));
             Assert.That(log.Warnings, Has.Some.Contains("the oldest was dropped"));
         }
 

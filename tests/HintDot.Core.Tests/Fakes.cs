@@ -99,10 +99,38 @@ namespace HintDotSdk.Core.Tests
         public readonly List<(string Url, string ApiKey, byte[] Jpeg)> Uploads = new List<(string, string, byte[])>();
         public readonly Queue<HttpResult> UploadResults = new Queue<HttpResult>();
 
-        public void PostJpeg(string url, string apiKey, byte[] jpeg, Action<HttpResult> done)
+        /* Every file upload with its type, headers and whether it came from a file on disk. */
+        public readonly List<(string Url, string ContentType, IDictionary<string, string> Headers, byte[] Body, bool FromDisk)>
+            Files = new List<(string, string, IDictionary<string, string>, byte[], bool)>();
+
+        public void PostFile(string url, string apiKey, string contentType, IDictionary<string, string> headers,
+            byte[] body, string path, Action<HttpResult> done)
         {
-            Uploads.Add((url, apiKey, jpeg));
-            done(UploadResults.Count > 0 ? UploadResults.Dequeue() : new HttpResult(201));
+            byte[] sent = body ?? File.ReadAllBytes(path);
+            Uploads.Add((url, apiKey, sent));
+            Files.Add((url, contentType, headers, sent, body == null));
+            if (HoldFile != null && HoldFile(url))
+            {
+                heldFile = done;
+                return;
+            }
+
+            HttpResult? scripted = FileAnswer?.Invoke(url);
+            done(scripted ?? (UploadResults.Count > 0 ? UploadResults.Dequeue() : new HttpResult(201)));
+        }
+
+        /* When set, answers a file by its URL before UploadResults; null falls through to them. */
+        public Func<string, HttpResult?> FileAnswer;
+
+        /* When set, a file whose URL it accepts waits for AnswerHeldFile. */
+        public Func<string, bool> HoldFile;
+        private Action<HttpResult> heldFile;
+
+        public void AnswerHeldFile(HttpResult result)
+        {
+            Action<HttpResult> done = heldFile;
+            heldFile = null;
+            done(result);
         }
     }
 
@@ -172,7 +200,7 @@ namespace HintDotSdk.Core.Tests
             HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null, string build = null,
             string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
             HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null,
-            Func<string, EventQueue> makeQueue = null)
+            Func<string, EventQueue> makeQueue = null, Func<bool> isUnmetered = null, bool savesOnWifiOnly = true)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -189,6 +217,7 @@ namespace HintDotSdk.Core.Tests
                     ReportLevel = level,
                     VerboseLog = verbose,
                     CollectFps = collectFps,
+                    SaveFilesOnWifiOnly = savesOnWifiOnly,
                 },
                 new HintDotHost
                 {
@@ -201,6 +230,7 @@ namespace HintDotSdk.Core.Tests
                     Random = new Random(1),
                     BackgroundWrites = false,
                     IsOnline = isOnline ?? (() => true),
+                    IsUnmetered = isUnmetered ?? (() => true),
                     CrashFolder = crashFolder,
                     WatchHangs = watchHangs,
                 },

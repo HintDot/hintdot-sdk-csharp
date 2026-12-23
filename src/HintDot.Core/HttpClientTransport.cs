@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -35,14 +37,35 @@ namespace HintDotSdk.Core
         }
 
         /// <inheritdoc />
-        public void PostJpeg(string url, string apiKey, byte[] jpeg, Action<HttpResult> done)
+        public void PostFile(string url, string apiKey, string contentType, IDictionary<string, string> headers,
+            byte[] body, string path, Action<HttpResult> done)
         {
             Start(() =>
             {
-                var content = new ByteArrayContent(jpeg);
-                content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+                HttpContent content;
+                if (body != null)
+                {
+                    content = new ByteArrayContent(body);
+                }
+                else
+                {
+                    /* Read from disk as it goes: a save may be 50 MB. Disposed with the request. */
+                    FileStream file = File.OpenRead(path);
+                    content = new StreamContent(file);
+                    content.Headers.ContentLength = file.Length;
+                }
+
+                content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
                 var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
                 request.Headers.Add("X-Api-Key", apiKey);
+                if (headers != null)
+                {
+                    foreach (KeyValuePair<string, string> header in headers)
+                    {
+                        request.Headers.Add(header.Key, header.Value);
+                    }
+                }
+
                 return request;
             }, done);
         }

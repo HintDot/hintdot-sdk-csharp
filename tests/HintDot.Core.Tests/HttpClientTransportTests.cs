@@ -132,8 +132,8 @@ namespace HintDotSdk.Core.Tests
             {
                 HttpResult result = default(HttpResult);
                 var done = new ManualResetEventSlim(false);
-                new HttpClientTransport(TimeSpan.FromSeconds(5)).PostJpeg(server.Url, "key",
-                    Encoding.ASCII.GetBytes("picture"), r =>
+                new HttpClientTransport(TimeSpan.FromSeconds(5)).PostFile(server.Url, "key", "image/jpeg", null,
+                    Encoding.ASCII.GetBytes("picture"), null, r =>
                     {
                         result = r;
                         done.Set();
@@ -145,6 +145,51 @@ namespace HintDotSdk.Core.Tests
                 Assert.That(server.Received, Does.Contain("X-Api-Key: key"));
                 Assert.That(server.Received, Does.EndWith("picture"));
             }
+        }
+
+        /* Scenario P27: a save goes from disk with its length, its type and its headers. */
+        [Test]
+        public void AFileGoesFromDiskWithItsLengthAndHeaders()
+        {
+            string file = System.IO.Path.GetTempFileName();
+            try
+            {
+                System.IO.File.WriteAllBytes(file, Encoding.ASCII.GetBytes("gzipped-save"));
+                using (var server = new OneShotServer("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                {
+                    HttpResult result = default(HttpResult);
+                    var done = new ManualResetEventSlim(false);
+                    new HttpClientTransport(TimeSpan.FromSeconds(5)).PostFile(server.Url, "key", "application/gzip",
+                        new System.Collections.Generic.Dictionary<string, string> { ["X-File-Name"] = "slot%201.sav" },
+                        null, file, r =>
+                        {
+                            result = r;
+                            done.Set();
+                        });
+
+                    Assert.That(done.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                    Assert.That(result.Status, Is.EqualTo(201));
+                    Assert.That(server.Received, Does.Contain("application/gzip"));
+                    Assert.That(server.Received, Does.Contain("Content-Length: 12"));
+                    Assert.That(server.Received, Does.Contain("X-File-Name: slot%201.sav"));
+                    Assert.That(server.Received, Does.EndWith("gzipped-save"));
+                }
+            }
+            finally
+            {
+                System.IO.File.Delete(file);
+            }
+        }
+
+        /* Scenario P24: a file that is gone ends with no answer, never an exception. */
+        [Test]
+        public void AFileThatCannotBeReadIsStatusZero()
+        {
+            HttpResult result = new HttpResult(-1);
+            new HttpClientTransport(TimeSpan.FromSeconds(5)).PostFile("http://127.0.0.1:1/", "key", "application/gzip",
+                null, null, System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid() + ".gz"), r => result = r);
+
+            Assert.That(result.Status, Is.Zero);
         }
 
         /* Scenario N9. */

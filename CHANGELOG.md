@@ -15,7 +15,20 @@
   next launch, at most 3 waiting. Without consent it stays in memory only. A "no" or an opt-out drops every picture
   that waits, in memory too. A picture the server would refuse (not a JPEG, over 1 MB, a side over 4,096 pixels) is not
   sent, with a warning, and the message still goes.
-- **`ITransport.PostJpeg`:** a new member for the upload. A transport of your own implements it.
+- **A save file with a feedback message:** `HintDotClient.SetFeedbackSaveProvider` registers the game's provider,
+  which returns `HintDotSave.FromBytes` or `HintDotSave.FromFile`. `CaptureFeedbackSave` calls it when the player opens
+  the form, copies and gzip-compresses the save on a worker thread and reports its size, and
+  `SendFeedback(..., attachSave: true)` sends it after the message, with its name and when it was written. The message
+  never waits for it. Over 50 MB after compression it is not sent, with a warning, and a larger file is never read
+  whole into memory. A file the game writes while the SDK reads it is not sent either, with a warning. With consent
+  it waits on disk, at most one, without consent in memory only. `HintDotConfig.SaveFilesOnWifiOnly`, on by default,
+  holds it while
+  `HintDotHost.IsUnmetered` says the connection is metered. A save that fails or takes long to upload never holds a
+  screenshot: each retries on its own.
+- **A screenshot or save the service does not store** (HTTP 409: the app takes none, or the player reached the day's
+  limit set in the app's settings) is dropped with a warning that says so.
+- **`ITransport.PostFile`:** a new member for the files of feedback messages, from bytes or streamed from a file. A
+  transport of your own implements it.
 - **`ScreenshotMarkup`:** the player's marks on a screenshot before it is sent, on raw RGBA pixels: pen strokes, opaque
   boxes that hide a part, Undo and Clear, and the mapping of a point on screen to the picture's pixels.
 

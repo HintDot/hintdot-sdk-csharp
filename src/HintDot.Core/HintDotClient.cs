@@ -97,10 +97,16 @@ namespace HintDotSdk.Core
         private readonly StateStore store;
         private readonly EventQueue queue;
         private readonly Dispatcher dispatcher;
-        private readonly ScreenshotUploads screenshots;
+        private readonly AttachmentUploads attachments;
 
         /* The picture KeepScreenshot took for the next message, null when none. */
         private byte[] keptScreenshot;
+
+        /* The game's save provider (SetFeedbackSaveProvider), null when none. */
+        private Func<HintDotSave> saveProvider;
+
+        /* The save CaptureFeedbackSave took for the next message, null when none. */
+        private SaveCapture keptSave;
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
 
@@ -159,8 +165,10 @@ namespace HintDotSdk.Core
             store = new StateStore(Directory, log);
             string queueFolder = Path.Combine(Directory, "queue");
             queue = makeQueue != null ? makeQueue(queueFolder) : new EventQueue(queueFolder, host.Clock, log);
-            screenshots = new ScreenshotUploads(Path.Combine(Directory, "screenshots"), config.Endpoint, config.ApiKey,
-                host.Transport, host.Clock, host.IsOnline, log, host.Random, Info);
+            Func<bool> isUnmetered = host.IsUnmetered ?? (() => true);
+            attachments = new AttachmentUploads(Path.Combine(Directory, "screenshots"), SaveFolder, config.Endpoint,
+                config.ApiKey, host.Transport, host.Clock, host.IsOnline,
+                () => !config.SaveFilesOnWifiOnly || isUnmetered(), log, host.Random, Info);
             dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
                 new DispatcherSettings
                 {
@@ -172,8 +180,8 @@ namespace HintDotSdk.Core
                     DataEpoch = OnDataEpoch,
                     DataEpochChanged = OnDataEpochChanged,
                     KnownDataEpoch = () => Interlocked.Read(ref sentEpoch) is long epoch && epoch >= 0 ? epoch : (long?)null,
-                    Stored = screenshots.Stored,
-                    Dropped = screenshots.Dropped,
+                    Stored = attachments.Stored,
+                    Dropped = attachments.Dropped,
                 });
         }
 
@@ -244,11 +252,11 @@ namespace HintDotSdk.Core
                 started = true;
                 state = store.Load();
                 Interlocked.Exchange(ref sentEpoch, state.DataEpoch ?? -1);
-                screenshots.Load();
+                attachments.Load();
                 if (!Collecting)
                 {
                     queue.Clear();
-                    screenshots.Clear();
+                    attachments.Clear();
                     return;
                 }
 
@@ -473,7 +481,7 @@ namespace HintDotSdk.Core
                     kept.Add(EventIdOf(line));
                     return true;
                 }, refused);
-                screenshots.ClearExcept(kept);
+                attachments.ClearExcept(kept);
                 state.DataEpoch = epoch;
                 Save();
             }
@@ -658,8 +666,11 @@ namespace HintDotSdk.Core
         /// <param name="attachDetails">true when the player chose to attach technical details</param>
         /// <param name="attachScreenshot">true to send the picture <see cref="KeepScreenshot"/> took with the message,
         /// when the player chose to attach it. Every call drops the kept picture, sent or not</param>
+        /// <param name="attachSave">true to send the save <see cref="CaptureFeedbackSave"/> took with the message, when
+        /// the player chose to attach it. The message does not wait for it: a save still compressing follows once it
+        /// is ready. Every call drops the kept save, sent or not</param>
         public void SendFeedback(string text, string category = null, IDictionary<string, object> props = null,
-            bool attachDetails = false, bool attachScreenshot = false)
+            bool attachDetails = false, bool attachScreenshot = false, bool attachSave = false)
         {
             lock (gate)
             {
@@ -670,6 +681,14 @@ namespace HintDotSdk.Core
 
                 byte[] screenshot = keptScreenshot;
                 keptScreenshot = null;
+                SaveCapture save = keptSave;
+                keptSave = null;
+                if (!attachSave && save != null)
+                {
+                    save.Release(log);
+                    save = null;
+                }
+
                 if (!attachScreenshot)
                 {
                     screenshot = null;
@@ -688,6 +707,7 @@ namespace HintDotSdk.Core
                 if (sent == null)
                 {
                     log.Warn("A feedback message without text is not sent.");
+                    save?.Release(log);
                     return;
                 }
 
@@ -715,6 +735,7 @@ namespace HintDotSdk.Core
                         feedbackLimitWarned = true;
                     }
 
+                    save?.Release(log);
                     return;
                 }
 
@@ -756,7 +777,12 @@ namespace HintDotSdk.Core
                 if (screenshot != null)
                 {
                     /* Without consent the message lives in memory only, and so does its picture. */
-                    screenshots.Add(eventId, screenshot, onDisk: Collecting);
+                    attachments.AddScreenshot(eventId, screenshot, onDisk: Collecting);
+                }
+
+                if (save != null)
+                {
+                    attachments.AddSave(eventId, save);
                 }
             }
 
@@ -775,6 +801,132 @@ namespace HintDotSdk.Core
             lock (gate)
             {
                 keptScreenshot = jpeg;
+            }
+        }
+
+        /// <summary>
+        /// Registers the game's save provider, which <see cref="CaptureFeedbackSave"/> calls: it returns the save to
+        /// attach to a feedback message (<see cref="HintDotSave.FromBytes"/> or <see cref="HintDotSave.FromFile"/>), or
+        /// <c>null</c> when there is none now. A game that can serialise its state at any moment returns a fresh
+        /// snapshot, one that cannot returns its last checkpoint. <c>null</c> removes the provider. Thread-safe.
+        /// </summary>
+        public void SetFeedbackSaveProvider(Func<HintDotSave> provider)
+        {
+            lock (gate)
+            {
+                saveProvider = provider;
+            }
+        }
+
+        /// <summary>
+        /// Takes the player's save for the next <see cref="SendFeedback"/> with <c>attachSave</c>, at the moment the
+        /// player decided to report, before the form opens: by the time they send, a checkpoint may have been written
+        /// over. Calls the save provider on this thread, then copies and gzip-compresses the save on a worker thread, so
+        /// a large file never stalls a frame. A new capture replaces the kept one. With consent the copy is kept on
+        /// disk, without consent in memory only.
+        /// </summary>
+        /// <remarks>
+        /// Never throws. No provider, a provider that throws or returns a save with neither bytes nor a file, a file
+        /// that cannot be read, or a save over 50 MB after compression ends with -1 and a warning. A provider that
+        /// returns <c>null</c> ends with -1 and no warning.
+        /// </remarks>
+        /// <param name="done">called once with the save's size in bytes after compression, or -1 when there is none.
+        /// Called on the worker thread, or on this one when the capture ends at once; may be <c>null</c></param>
+        public void CaptureFeedbackSave(Action<long> done)
+        {
+            SaveCapture capture;
+            HintDotSave save;
+            bool onDisk;
+            DateTime now;
+            lock (gate)
+            {
+                if (!Open())
+                {
+                    Report(done, -1);
+                    return;
+                }
+
+                DropKeptSave();
+                if (saveProvider == null)
+                {
+                    log.Warn("No feedback save provider is set (SetFeedbackSaveProvider): no save was captured.");
+                    Report(done, -1);
+                    return;
+                }
+
+                try
+                {
+                    save = saveProvider();
+                }
+                catch (Exception e)
+                {
+                    log.Warn("The feedback save provider failed: no save was captured (" + e.Message + ").");
+                    Report(done, -1);
+                    return;
+                }
+
+                if (save == null)
+                {
+                    Report(done, -1);
+                    return;
+                }
+
+                if (save.Bytes == null && string.IsNullOrEmpty(save.Path))
+                {
+                    log.Warn("The feedback save provider returned a save with neither bytes nor a file: no save was "
+                             + "captured.");
+                    Report(done, -1);
+                    return;
+                }
+
+                now = host.Clock.UtcNow;
+                if (save.Bytes != null)
+                {
+                    /* Copied here, so the game may change its buffer once this returns. */
+                    save = HintDotSave.FromBytes(save.Name, (byte[])save.Bytes.Clone(), save.SavedAtUtc);
+                }
+
+                string name = SaveCapture.CleanName(save.Name, save.Path);
+                capture = new SaveCapture(UuidV7.New(now), name);
+                keptSave = capture;
+                onDisk = Collecting;
+            }
+
+            if (host.BackgroundWrites)
+            {
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                    Report(done, capture.Compress(save, SaveFolder, onDisk, now, log)));
+            }
+            else
+            {
+                Report(done, capture.Compress(save, SaveFolder, onDisk, now, log));
+            }
+        }
+
+        /* The folder of saves: captures being compressed and saves waiting for their upload. */
+        private string SaveFolder => Path.Combine(Directory, "saves");
+
+        /* Lets the kept save go, its file too. Under the lock. */
+        private void DropKeptSave()
+        {
+            keptSave?.Release(log);
+            keptSave = null;
+        }
+
+        private void Report(Action<long> done, long size)
+        {
+            if (done == null)
+            {
+                return;
+            }
+
+            try
+            {
+                done(size);
+            }
+            catch (Exception e)
+            {
+                log.Warn("A feedback save callback threw: " + e.Message);
             }
         }
 
@@ -821,7 +973,8 @@ namespace HintDotSdk.Core
                     /* Refused or withdrawn: nothing queued leaves the device, and nothing more is collected. */
                     tracker.End();
                     queue.Clear();
-                    screenshots.Clear();
+                    attachments.Clear();
+                    DropKeptSave();
                     dispatcher.Reset();
                     state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
                     Save();
@@ -862,7 +1015,8 @@ namespace HintDotSdk.Core
                 {
                     tracker.End();
                     queue.Clear();
-                    screenshots.Clear();
+                    attachments.Clear();
+                    DropKeptSave();
                     dispatcher.Reset();
                     state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
                     Save();
@@ -905,7 +1059,7 @@ namespace HintDotSdk.Core
             }
 
             dispatcher.Tick(heldOnly);
-            screenshots.Tick();
+            attachments.Tick();
         }
 
         /* Tick's part for a collecting SDK. Under the lock. */

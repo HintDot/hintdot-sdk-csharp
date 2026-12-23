@@ -114,6 +114,13 @@ namespace HintDotSdk.Core
         public bool CollectFps = true;
 
         /// <summary>
+        /// Whether a feedback message's save file waits for an unmetered connection (Wi-Fi, Ethernet) before it is
+        /// uploaded, so a player's mobile data is not spent on up to 50 MB. On by default. The message and its
+        /// screenshot never wait. See <see cref="HintDotHost.IsUnmetered"/>.
+        /// </summary>
+        public bool SaveFilesOnWifiOnly = true;
+
+        /// <summary>
         /// How long <see cref="HintDotClient.Quit"/> may wait in all for the answers to what it sends through
         /// <see cref="HintDotHost.QuitTransport"/>. Default 2 seconds. Zero or less starts the send and does not
         /// wait. The wait ends at the last answer, so a quit on a good network is delayed by its request only.
@@ -144,6 +151,12 @@ namespace HintDotSdk.Core
 
         /// <summary>False while the device has no network at all (<c>internetReachability</c>).</summary>
         public Func<bool> IsOnline = () => true;
+
+        /// <summary>
+        /// False while the connection is metered (mobile data): a save file then waits when
+        /// <see cref="HintDotConfig.SaveFilesOnWifiOnly"/> is on. True by default, for a desktop.
+        /// </summary>
+        public Func<bool> IsUnmetered = () => true;
 
         /// <summary>
         /// The root for the SDK's files (<c>Application.persistentDataPath</c>). The SDK uses

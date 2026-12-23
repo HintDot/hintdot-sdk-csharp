@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace HintDotSdk.Core
 {
@@ -15,11 +16,20 @@ namespace HintDotSdk.Core
         void Post(string url, string json, Action<HttpResult> done);
 
         /// <summary>
-        /// POSTs <paramref name="jpeg"/> as <c>image/jpeg</c> to <paramref name="url"/> with the app's key in the
-        /// <c>X-Api-Key</c> header, and calls <paramref name="done"/> exactly once, from any thread and possibly before
-        /// returning. Used for a feedback message's screenshot.
+        /// POSTs a file to <paramref name="url"/> with the app's key in the <c>X-Api-Key</c> header and its
+        /// <c>Content-Length</c>, and calls <paramref name="done"/> exactly once, from any thread and possibly before
+        /// returning. Used for a feedback message's screenshot and save file. A file that cannot be read ends with
+        /// status 0.
         /// </summary>
-        void PostJpeg(string url, string apiKey, byte[] jpeg, Action<HttpResult> done);
+        /// <param name="url">where to send it</param>
+        /// <param name="apiKey">the app's key</param>
+        /// <param name="contentType">the body's type, as <c>image/jpeg</c></param>
+        /// <param name="headers">further headers, may be <c>null</c>. Their values are ASCII</param>
+        /// <param name="body">the bytes to send, or <c>null</c> to send the file at <paramref name="path"/></param>
+        /// <param name="path">a file to send, read from disk as it goes, when <paramref name="body"/> is <c>null</c></param>
+        /// <param name="done">called with the result</param>
+        void PostFile(string url, string apiKey, string contentType, IDictionary<string, string> headers, byte[] body,
+            string path, Action<HttpResult> done);
     }
 
     /// <summary>What a request ended with.</summary>

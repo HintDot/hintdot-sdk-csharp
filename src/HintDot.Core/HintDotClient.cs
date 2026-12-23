@@ -97,6 +97,10 @@ namespace HintDotSdk.Core
         private readonly StateStore store;
         private readonly EventQueue queue;
         private readonly Dispatcher dispatcher;
+        private readonly ScreenshotUploads screenshots;
+
+        /* The picture KeepScreenshot took for the next message, null when none. */
+        private byte[] keptScreenshot;
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
 
@@ -119,6 +123,9 @@ namespace HintDotSdk.Core
         private HangWatch hangs;
         private bool stallRecorded;
         private SdkState state = new SdkState();
+
+        /* The data epoch of the state last saved, -1 for none: read by the dispatcher as it builds a batch, without the gate. */
+        private long sentEpoch = -1;
         private bool started;
         private bool closed;
         private DateTime lastSave;
@@ -152,6 +159,8 @@ namespace HintDotSdk.Core
             store = new StateStore(Directory, log);
             string queueFolder = Path.Combine(Directory, "queue");
             queue = makeQueue != null ? makeQueue(queueFolder) : new EventQueue(queueFolder, host.Clock, log);
+            screenshots = new ScreenshotUploads(Path.Combine(Directory, "screenshots"), config.Endpoint, config.ApiKey,
+                host.Transport, host.Clock, host.IsOnline, log, host.Random, Info);
             dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
                 new DispatcherSettings
                 {
@@ -161,6 +170,10 @@ namespace HintDotSdk.Core
                     Interval = config.Debug ? DebugSendInterval : SendInterval,
                     Verbose = config.VerboseLog,
                     DataEpoch = OnDataEpoch,
+                    DataEpochChanged = OnDataEpochChanged,
+                    KnownDataEpoch = () => Interlocked.Read(ref sentEpoch) is long epoch && epoch >= 0 ? epoch : (long?)null,
+                    Stored = screenshots.Stored,
+                    Dropped = screenshots.Dropped,
                 });
         }
 
@@ -230,9 +243,12 @@ namespace HintDotSdk.Core
 
                 started = true;
                 state = store.Load();
+                Interlocked.Exchange(ref sentEpoch, state.DataEpoch ?? -1);
+                screenshots.Load();
                 if (!Collecting)
                 {
                     queue.Clear();
+                    screenshots.Clear();
                     return;
                 }
 
@@ -390,10 +406,11 @@ namespace HintDotSdk.Core
         }
 
         /*
-         * From the dispatcher, outside its lock: the server named the app's data epoch. Another than the kept one means
-         * the app's data was deleted there, so the level counts start again, as for a new install. The first one an
-         * install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is kept:
-         * the answer was to a message sent without consent, or came after a "no" or an opt-out.
+         * From the dispatcher, outside its lock: an accepted batch's answer named the app's data epoch. The first one an
+         * install learns is only kept: whether a deletion came before cannot be told, and from then on every batch names
+         * it. Another than the kept one is a deletion this install missed (OnDataEpochChanged is the usual way to learn
+         * of one). Not collecting, nothing is kept: the answer was to a message sent without consent, or came after a
+         * "no" or an opt-out.
          */
         private void OnDataEpoch(long epoch)
         {
@@ -404,16 +421,94 @@ namespace HintDotSdk.Core
                     return;
                 }
 
-                if (state.DataEpoch.HasValue && state.Levels.Count > 0)
+                if (state.DataEpoch.HasValue)
                 {
-                    state.Levels.Clear();
-                    levelsFullWarned = false;
-                    Info("The app's data was deleted on the server: the level counts start again.");
+                    StartAgain();
                 }
 
                 state.DataEpoch = epoch;
                 Save();
             }
+        }
+
+        /*
+         * From the dispatcher, outside its lock: the server refused a batch made for the kept data epoch (409
+         * DATA_EPOCH_CHANGED), as the app's data was deleted there, and `refused` holds its lines. Everything queued was
+         * made for that data too, so it goes with the pictures of its messages, and the install starts again from the
+         * new epoch. The players' messages stay, those of the refused batch first, with their pictures: one may have
+         * been written offline after the deletion, and the server, judging each by its time, drops the others. A batch
+         * built before the new epoch was kept is refused too: its messages are queued again and nothing else changes.
+         */
+        private void OnDataEpochChanged(long epoch, IReadOnlyList<string> refused)
+        {
+            lock (gate)
+            {
+                if (!Collecting)
+                {
+                    return;
+                }
+
+                if (state.DataEpoch == epoch)
+                {
+                    foreach (string line in refused ?? new string[0])
+                    {
+                        if (IsMessage(line))
+                        {
+                            queue.Append(line, true);
+                        }
+                    }
+
+                    return;
+                }
+
+                StartAgain();
+                var kept = new List<string>();
+                queue.ClearKeeping(line =>
+                {
+                    if (!IsMessage(line))
+                    {
+                        return false;
+                    }
+
+                    kept.Add(EventIdOf(line));
+                    return true;
+                }, refused);
+                screenshots.ClearExcept(kept);
+                state.DataEpoch = epoch;
+                Save();
+            }
+        }
+
+        /* True for a queued line of a player's message (FeedbackRules.EventName). */
+        private static bool IsMessage(string line)
+        {
+            Dictionary<string, object> parsed = JsonReader.TryParseObject(line);
+            return parsed != null && parsed.TryGetValue("name", out object name) && name as string == FeedbackRules.EventName;
+        }
+
+        /* The event id of a queued line, null when it has none. */
+        private static string EventIdOf(string line)
+        {
+            Dictionary<string, object> parsed = JsonReader.TryParseObject(line);
+            return parsed != null && parsed.TryGetValue("event_id", out object id) ? id as string : null;
+        }
+
+        /*
+         * The app's data was deleted on the server, so what the device keeps because the server had it goes: the level
+         * counts, the session count, the first_launch mark and the open session, whose session_start is gone (no
+         * session_end, it would be a row with no start). The next session starts at the next tick, event or return to
+         * the front, on the thread that starts sessions (DeviceProps), as the install's first. The install id, consent
+         * and version stay. Under the gate.
+         */
+        private void StartAgain()
+        {
+            state.Levels.Clear();
+            levelsFullWarned = false;
+            state.FirstLaunchSent = false;
+            state.SessionCount = 0;
+            tracker.End();
+            state.Session = null;
+            Info("The app's data was deleted on the server: the next session starts as the install's first.");
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -552,23 +647,41 @@ namespace HintDotSdk.Core
         /// <para>
         /// Checked on the device, each with a warning and never an exception: a <c>null</c>, empty or blank text is not
         /// sent. A text over <see cref="FeedbackRules.MaxTextLength"/> characters is sent cut. A category other than
-        /// <see cref="FeedbackRules.Bug"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
+        /// <see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Idea"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
         /// Properties that break <see cref="EventRules"/> are left out. More than <see cref="FeedbackRules.MaxPerMinute"/>
         /// messages in a minute are dropped.
         /// </para>
         /// </remarks>
         /// <param name="text">what the player wrote</param>
-        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
+        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Idea"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
         /// <param name="props">the game's own properties (the level, a save slot), may be <c>null</c>. Copied</param>
         /// <param name="attachDetails">true when the player chose to attach technical details</param>
+        /// <param name="attachScreenshot">true to send the picture <see cref="KeepScreenshot"/> took with the message,
+        /// when the player chose to attach it. Every call drops the kept picture, sent or not</param>
         public void SendFeedback(string text, string category = null, IDictionary<string, object> props = null,
-            bool attachDetails = false)
+            bool attachDetails = false, bool attachScreenshot = false)
         {
             lock (gate)
             {
                 if (!Open())
                 {
                     return;
+                }
+
+                byte[] screenshot = keptScreenshot;
+                keptScreenshot = null;
+                if (!attachScreenshot)
+                {
+                    screenshot = null;
+                }
+                else if (screenshot != null)
+                {
+                    string refused = ScreenshotRules.Problem(screenshot);
+                    if (refused != null)
+                    {
+                        log.Warn(refused);
+                        screenshot = null;
+                    }
                 }
 
                 string sent = FeedbackRules.Text(text, out bool cut);
@@ -586,8 +699,9 @@ namespace HintDotSdk.Core
 
                 if (!FeedbackRules.IsCategory(category))
                 {
-                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "' and '"
-                             + FeedbackRules.Other + "': the message is sent without a category.");
+                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "', '"
+                             + FeedbackRules.Idea + "' and '" + FeedbackRules.Other
+                             + "': the message is sent without a category.");
                     category = null;
                 }
 
@@ -612,18 +726,20 @@ namespace HintDotSdk.Core
                 }
 
                 string attached = attachDetails ? logTail.Text() : null;
+                string eventId;
                 if (Collecting)
                 {
                     Wake(now);
                     EnsureSession(now);
-                    Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
+                    eventId = Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
                         log: string.IsNullOrEmpty(attached) ? null : attached, text: sent);
                 }
                 else
                 {
+                    eventId = UuidV7.New(now);
                     dispatcher.Hold(new HintDotEvent
                     {
-                        EventId = UuidV7.New(now),
+                        EventId = eventId,
                         Name = FeedbackRules.EventName,
                         ClientTime = now,
                         AppVersion = attachDetails ? config.AppVersion ?? string.Empty : null,
@@ -636,9 +752,30 @@ namespace HintDotSdk.Core
                     }.ToJson());
                     Info("Holding a feedback message sent without consent.");
                 }
+
+                if (screenshot != null)
+                {
+                    /* Without consent the message lives in memory only, and so does its picture. */
+                    screenshots.Add(eventId, screenshot, onDisk: Collecting);
+                }
             }
 
             dispatcher.Flush();
+        }
+
+        /// <summary>
+        /// Keeps <paramref name="jpeg"/>, the frame the engine layer took when the player opened the feedback form, for
+        /// the next <see cref="SendFeedback"/> with <c>attachScreenshot</c>. A new picture replaces the kept one, and
+        /// <c>null</c> drops it (a capture that failed). Kept in memory only until that call. Thread-safe.
+        /// </summary>
+        /// <param name="jpeg">a JPEG of at most <see cref="ScreenshotRules.MaxBytes"/> bytes and
+        /// <see cref="ScreenshotRules.MaxSide"/> pixels on a side, or <c>null</c>. Not copied: do not change it after</param>
+        public void KeepScreenshot(byte[] jpeg)
+        {
+            lock (gate)
+            {
+                keptScreenshot = jpeg;
+            }
         }
 
         /// <summary>
@@ -675,7 +812,7 @@ namespace HintDotSdk.Core
                 if (config.Mode == HintDotMode.Anonymous)
                 {
                     state.Consent = answer;
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
@@ -684,9 +821,10 @@ namespace HintDotSdk.Core
                     /* Refused or withdrawn: nothing queued leaves the device, and nothing more is collected. */
                     tracker.End();
                     queue.Clear();
+                    screenshots.Clear();
                     dispatcher.Reset();
                     state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
@@ -724,14 +862,15 @@ namespace HintDotSdk.Core
                 {
                     tracker.End();
                     queue.Clear();
+                    screenshots.Clear();
                     dispatcher.Reset();
                     state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
                 state.OptedOut = false;
-                store.Save(state);
+                Save();
                 if (Collecting)
                 {
                     StartHelpers();
@@ -766,6 +905,7 @@ namespace HintDotSdk.Core
             }
 
             dispatcher.Tick(heldOnly);
+            screenshots.Tick();
         }
 
         /* Tick's part for a collecting SDK. Under the lock. */
@@ -777,6 +917,12 @@ namespace HintDotSdk.Core
             if (quietSince.HasValue)
             {
                 EndSession("timeout", quietSince.Value);
+            }
+
+            /* Played with no session open: the app's data was deleted on the server and its session went with it. */
+            if (tracker.Active && tracker.Current == null)
+            {
+                StartSession(now);
             }
 
             /* Back from a freeze: the stored session must stop saying it is frozen. */
@@ -941,6 +1087,7 @@ namespace HintDotSdk.Core
         private void Save()
         {
             store.Save(state);
+            Interlocked.Exchange(ref sentEpoch, state.DataEpoch ?? -1);
         }
 
         private bool Open()
@@ -1029,12 +1176,6 @@ namespace HintDotSdk.Core
             }
 
             StartSession(now);
-            if (state.InstallId != null && !state.FirstLaunchSent)
-            {
-                TrackLocked("first_launch", new Dictionary<string, object>(), now);
-                state.FirstLaunchSent = true;
-            }
-
             if (state.Version != null && (state.Version != config.AppVersion || BuildChanged()))
             {
                 /* The build id is a GUID nobody can read, so the event says what changed instead of sending it. */
@@ -1214,6 +1355,16 @@ namespace HintDotSdk.Core
 
             Emit("session_start", props, now, tracker.Current.Id, tracker.NextSeq());
             SaveSession(now);
+            /*
+             * At the install's first session, or its first since the app's data was deleted (OnDataEpoch). Marked sent
+             * only after the session is stored: a kill between the two sends it again in session 2, never loses it.
+             */
+            if (state.InstallId != null && !state.FirstLaunchSent)
+            {
+                Emit("first_launch", new Dictionary<string, object>(), now, tracker.Current.Id, tracker.NextSeq());
+                state.FirstLaunchSent = true;
+                Save();
+            }
         }
 
         private void EndSession(string reason, DateTime at)
@@ -1255,7 +1406,8 @@ namespace HintDotSdk.Core
             session.Quality = quality;
         }
 
-        private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
+        /* Queues an event; returns its id. */
+        private string Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
             string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null,
             string text = null)
         {
@@ -1284,6 +1436,7 @@ namespace HintDotSdk.Core
             queue.Append(e.ToJson(), EventQueue.IsEssential(name));
             writer?.Signal();
             Info("Queued \"" + name + "\".");
+            return e.EventId;
         }
 
         private void Info(string message)
@@ -1311,7 +1464,7 @@ namespace HintDotSdk.Core
             {
                 state.AnonId = Guid.NewGuid().ToString("D");
                 state.AnonWeek = week;
-                store.Save(state);
+                Save();
             }
 
             return state.AnonId;

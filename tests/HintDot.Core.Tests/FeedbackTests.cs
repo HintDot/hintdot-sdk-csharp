@@ -146,6 +146,20 @@ namespace HintDotSdk.Core.Tests
             Assert.That(log.Warnings, Has.Some.Contains("'crash'"));
         }
 
+        /* Scenario P4: each category of the server's list goes as given. */
+        [TestCase(FeedbackRules.Bug)]
+        [TestCase(FeedbackRules.Idea)]
+        [TestCase(FeedbackRules.Other)]
+        public void EachCategoryOfTheListGoesAsGiven(string category)
+        {
+            HintDotClient client = Collecting(HintDotMode.Full);
+            client.SendFeedback("A message", category);
+            client.Tick();
+
+            Assert.That(Props(LastSent())["category"], Is.EqualTo(category));
+            Assert.That(log.Warnings, Is.Empty);
+        }
+
         /* Scenario P4: properties that break the rules are left out, the text still goes. */
         [Test]
         public void BadPropertiesAreLeftOutAndTheTextStillGoes()

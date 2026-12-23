@@ -13,6 +13,13 @@ namespace HintDotSdk.Core
         /// calls <paramref name="done"/> exactly once, from any thread and possibly before returning.
         /// </summary>
         void Post(string url, string json, Action<HttpResult> done);
+
+        /// <summary>
+        /// POSTs <paramref name="jpeg"/> as <c>image/jpeg</c> to <paramref name="url"/> with the app's key in the
+        /// <c>X-Api-Key</c> header, and calls <paramref name="done"/> exactly once, from any thread and possibly before
+        /// returning. Used for a feedback message's screenshot.
+        /// </summary>
+        void PostJpeg(string url, string apiKey, byte[] jpeg, Action<HttpResult> done);
     }
 
     /// <summary>What a request ended with.</summary>

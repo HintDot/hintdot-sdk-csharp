@@ -1669,6 +1669,15 @@ namespace HintDotSdk.Core.Tests
                 "{\"success\":true,\"data\":{\"accepted\":1,\"rejected\":0,\"refused\":[]" + named + "}}"));
         }
 
+        /* Sends what is queued, the server refusing it as made for another data epoch than its `epoch`. */
+        private void SendAndRefuseAsDeleted(HintDotClient client, long epoch)
+        {
+            client.Flush();
+            client.Tick();
+            transport.Answer(new HttpResult(409, null, "{\"success\":false,\"message\":\"The app's data was deleted.\","
+                + "\"code\":\"DATA_EPOCH_CHANGED\",\"args\":{\"dataEpoch\":" + epoch + "},\"data\":null}"));
+        }
+
         private static object Epoch(Dictionary<string, object> e)
         {
             return e.TryGetValue("data_epoch", out object epoch) ? epoch : null;
@@ -1726,6 +1735,254 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Props(start)["attempt"] + "/" + Props(start)["passes"], Is.EqualTo("1/0"),
                 "the app's data was deleted: counted as a new install");
             Assert.That(Epoch(start), Is.EqualTo(1766000000000L));
+        }
+
+        /*
+         * Scenario X1: the app's data was deleted on the server, the open session's start with it. The session ends
+         * without a session_end and the next tick starts the install's first session again, with first_launch, under
+         * the same install id. Killed before that tick, the next launch recovers nothing.
+         */
+        [Test]
+        public void AnotherDataEpochStartsTheSessionAndFirstLaunchAgain()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            Dictionary<string, object> before = Queued(client)[1];
+            SendAndAnswer(client, 1765000000000);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            client.Track("menu_open");
+            SendAndRefuseAsDeleted(client, 1766000000000);
+
+            var stored = JsonReader.TryParseObject(File.ReadAllText(Path.Combine(client.Directory, "state.json")));
+            Assert.That(stored.ContainsKey("session"), Is.False, "a kill now leaves no session to recover");
+            Assert.That(stored["first_launch_sent"], Is.False);
+
+            client.Tick();
+            List<Dictionary<string, object>> events = Queued(client).Where(e => (string)e["name"] != "heartbeat").ToList();
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }));
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
+            Assert.That(events.Select(e => e["install_id"]), Is.All.EqualTo(before["install_id"]));
+            Assert.That(events[0]["session_id"], Is.Not.EqualTo(before["session_id"]));
+        }
+
+        /* Scenario X1: anonymous mode has no first_launch, so the new session is its session_start alone. */
+        [Test]
+        public void AnotherDataEpochInAnonymousModeStartsASessionWithoutFirstLaunch()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            string before = (string)Queued(client)[0]["session_id"];
+            SendAndAnswer(client, 1765000000000);
+            client.Track("menu_open");
+            SendAndRefuseAsDeleted(client, 1766000000000);
+            client.Tick();
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start" }));
+            Assert.That(events[0]["session_id"], Is.Not.EqualTo(before));
+        }
+
+        /* Scenario X2: nobody is playing, so no session opens until the game is in front again. */
+        [Test]
+        public void AnotherDataEpochWithNoSessionOpenWaitsForTheNext()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            SendAndAnswer(client, 1765000000000);
+            client.OnFocus(false);
+            transport.Answer(new HttpResult(409, null, "{\"success\":false,\"code\":\"DATA_EPOCH_CHANGED\","
+                + "\"args\":{\"dataEpoch\":1766000000000}}"));
+            clock.Advance(SessionTracker.Timeout + TimeSpan.FromMinutes(1));
+            client.Tick();
+            Assert.That(Queued(client), Is.Empty, "no session opens while the game is in the background");
+
+            client.OnFocus(true);
+
+            List<Dictionary<string, object>> events = Queued(client).Where(e => (string)e["name"] != "heartbeat").ToList();
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }));
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
+        }
+
+        /*
+         * Scenario X4: once an install knows the epoch every batch names it, so the server can refuse one made for
+         * deleted data. Before the first answer that names one, a batch names none.
+         */
+        [Test]
+        public void EveryBatchNamesTheDataEpochOnceKnown()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            SendAndAnswer(client, 1765000000000);
+            client.Track("menu_open");
+            SendAndAnswer(client, 1765000000000);
+            client.Quit();
+
+            Assert.That(transport.Body(0).ContainsKey("data_epoch"), Is.False);
+            Assert.That(transport.Body(1)["data_epoch"], Is.EqualTo(1765000000000L));
+        }
+
+        /*
+         * Scenario X4: after a "no" or an opt-out a message goes on its own, without the epoch the install kept while it
+         * collected. Named, a reset since would refuse every such message, and the install, not collecting, would never
+         * keep the new epoch.
+         */
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ABatchNamesNoEpochOnceCollectingStops(bool optOut)
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            SendAndAnswer(client, 1765000000000);
+            if (optOut)
+            {
+                client.SetOptOut(true);
+            }
+            else
+            {
+                client.SetConsent(false);
+            }
+
+            client.SendFeedback("Sent without consent");
+            client.Tick();
+
+            Dictionary<string, object> body = transport.Body(transport.Requests.Count - 1);
+            Assert.That(((List<object>)body["events"]).Cast<Dictionary<string, object>>().Select(e => e["name"]),
+                Is.EqualTo(new[] { FeedbackRules.EventName }));
+            Assert.That(body.ContainsKey("data_epoch"), Is.False);
+        }
+
+        /*
+         * Scenario X5 on quit: a message in the batch a quit sends outlives its refusal. The quit sends it again with the
+         * new epoch while it has time, else the next launch does.
+         */
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ARefusalForDeletedDataOnQuitKeepsTheMessages(bool online)
+        {
+            var quit = new FakeTransport();
+            HintDotClient first = Client(HintDotMode.Full, quitTransport: quit);
+            first.Start();
+            first.SetConsent(true);
+            SendAndAnswer(first, 1765000000000);
+            first.Track("shop_open");
+            first.SendFeedback("Written offline after the reset");
+            quit.Results.Enqueue(new HttpResult(409, null, "{\"success\":false,\"code\":\"DATA_EPOCH_CHANGED\","
+                + "\"args\":{\"dataEpoch\":1766000000000}}"));
+            /* The second request is stored, or gets no answer and the message waits for the next launch. */
+            quit.Results.Enqueue(online ? new HttpResult(202) : new HttpResult(0));
+            first.Quit();
+
+            Assert.That(quit.Requests, Has.Count.EqualTo(2));
+            Assert.That(quit.Body(1)["data_epoch"], Is.EqualTo(1766000000000L));
+            Assert.That(quit.Events(1).Select(e => e["text"]), Is.EqualTo(new[] { "Written offline after the reset" }));
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            List<string> names = Names(Queued(next));
+            Assert.That(names, Is.EqualTo(online
+                ? new[] { "session_start", "first_launch" }
+                : new[] { FeedbackRules.EventName, "session_start", "first_launch" }));
+        }
+
+        /*
+         * Scenario X1: the refusal is the news. What was queued for the deleted data is not sent, and a refusal of
+         * another kind stays a dropped batch with a warning.
+         */
+        [Test]
+        public void ARefusalForDeletedDataDropsTheQueueWithoutAWarning()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            SendAndAnswer(client, 1765000000000);
+            client.Track("menu_open");
+            client.Flush();
+            client.Tick();
+            client.Track("map_open");
+            client.Queue.Persist();
+            transport.Answer(new HttpResult(409, null, "{\"success\":false,\"code\":\"DATA_EPOCH_CHANGED\","
+                + "\"args\":{\"dataEpoch\":1766000000000}}"));
+
+            Assert.That(Names(Queued(client)), Has.No.Member("map_open"), "made for the deleted data");
+            Assert.That(log.Warnings, Is.Empty);
+
+            client.Track("shop_open");
+            client.Flush();
+            client.Tick();
+            transport.Answer(new HttpResult(409, null, "{\"success\":false,\"message\":\"Something else.\"}"));
+            Assert.That(log.Warnings, Has.Some.Contains("HTTP 409"));
+        }
+
+        /* Scenario X1 on quit: the refusal of the quit's batch is the news too, and the next launch starts from it. */
+        [Test]
+        public void ARefusalForDeletedDataOnQuitKeepsTheNewEpochForTheNextLaunch()
+        {
+            var quit = new FakeTransport();
+            HintDotClient first = Client(HintDotMode.Full, quitTransport: quit);
+            first.Start();
+            first.SetConsent(true);
+            SendAndAnswer(first, 1765000000000);
+            first.Track("shop_open");
+            quit.Results.Enqueue(new HttpResult(409, null, "{\"success\":false,\"code\":\"DATA_EPOCH_CHANGED\","
+                + "\"args\":{\"dataEpoch\":1766000000000}}"));
+            first.Quit();
+
+            Assert.That(log.Warnings, Is.Empty);
+            var stored = JsonReader.TryParseObject(File.ReadAllText(Path.Combine(first.Directory, "state.json")));
+            Assert.That(stored["data_epoch"], Is.EqualTo(1766000000000L));
+
+            HintDotClient next = Client(HintDotMode.Full);
+            next.Start();
+            List<Dictionary<string, object>> events = Queued(next);
+            Assert.That(Names(events), Is.EqualTo(new[] { "session_start", "first_launch" }), "nothing of the old data");
+            Assert.That(events.Select(e => e["session_num"]), Is.All.EqualTo(1L));
+        }
+
+        /*
+         * Scenario X1: an accepted batch whose answer names another epoch (the reset came while it was on its way) starts
+         * again too. Its batch was stored, so the queue stays.
+         */
+        [Test]
+        public void AnAcceptedAnswerWithAnotherEpochStartsTheSessionAgainAndKeepsTheQueue()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            SendAndAnswer(client, 1765000000000);
+            string before = (string)transport.Events(0)[0]["session_id"];
+            client.Track("menu_open");
+            client.Flush();
+            client.Tick();
+            client.Track("map_open");
+            transport.Answer(new HttpResult(202, null,
+                "{\"success\":true,\"data\":{\"accepted\":1,\"rejected\":0,\"refused\":[],\"data_epoch\":1766000000000}}"));
+            client.Tick();
+
+            List<Dictionary<string, object>> events = Queued(client).Where(e => (string)e["name"] != "heartbeat").ToList();
+            Assert.That(Names(events), Is.EqualTo(new[] { "map_open", "session_start", "first_launch" }));
+            Assert.That(events[1]["session_id"], Is.Not.EqualTo(before));
+            Assert.That(events[1]["session_num"], Is.EqualTo(1L));
+        }
+
+        /* Scenario X3: the first epoch an install reads may be older than its data: nothing starts again. */
+        [Test]
+        public void TheFirstDataEpochKeepsTheSession()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            string before = (string)Queued(client)[0]["session_id"];
+            SendAndAnswer(client, 1765000000000);
+            client.Track("menu_open");
+            SendAndAnswer(client, 1765000000000);
+            client.Track("map_open");
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Names(events), Is.EqualTo(new[] { "map_open" }));
+            Assert.That(events[0]["session_id"], Is.EqualTo(before));
+            Assert.That(events[0]["session_num"], Is.EqualTo(1L));
         }
 
         /* Scenario L7: every answer names the epoch, and the same one again clears nothing. */

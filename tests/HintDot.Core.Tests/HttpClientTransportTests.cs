@@ -124,6 +124,29 @@ namespace HintDotSdk.Core.Tests
             }
         }
 
+        /* Scenario P13: a screenshot goes as image/jpeg with the key in its header. */
+        [Test]
+        public void AJpegGoesWithItsTypeAndTheKeyInAHeader()
+        {
+            using (var server = new OneShotServer("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+            {
+                HttpResult result = default(HttpResult);
+                var done = new ManualResetEventSlim(false);
+                new HttpClientTransport(TimeSpan.FromSeconds(5)).PostJpeg(server.Url, "key",
+                    Encoding.ASCII.GetBytes("picture"), r =>
+                    {
+                        result = r;
+                        done.Set();
+                    });
+
+                Assert.That(done.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                Assert.That(result.Status, Is.EqualTo(201));
+                Assert.That(server.Received, Does.Contain("image/jpeg"));
+                Assert.That(server.Received, Does.Contain("X-Api-Key: key"));
+                Assert.That(server.Received, Does.EndWith("picture"));
+            }
+        }
+
         /* Scenario N9. */
         [Test]
         public void NoServerIsStatusZero()

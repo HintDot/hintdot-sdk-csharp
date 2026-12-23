@@ -94,6 +94,16 @@ namespace HintDotSdk.Core.Tests
         {
             return (Dictionary<string, object>)JsonReader.Parse(Requests[i].Body);
         }
+
+        /* Screenshot uploads, answered at once with the next queued result, 201 by default. */
+        public readonly List<(string Url, string ApiKey, byte[] Jpeg)> Uploads = new List<(string, string, byte[])>();
+        public readonly Queue<HttpResult> UploadResults = new Queue<HttpResult>();
+
+        public void PostJpeg(string url, string apiKey, byte[] jpeg, Action<HttpResult> done)
+        {
+            Uploads.Add((url, apiKey, jpeg));
+            done(UploadResults.Count > 0 ? UploadResults.Dequeue() : new HttpResult(201));
+        }
     }
 
     /* A fresh folder under the system temp, deleted after the test. */

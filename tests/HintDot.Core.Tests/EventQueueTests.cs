@@ -419,6 +419,28 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Directory.GetFiles(dir), Is.Empty);
         }
 
+        /*
+         * Scenario X5: clearing for deleted data keeps the lines asked for, from a refused batch, a sealed one, the batch
+         * being filled and the buffer, in that order.
+         */
+        [Test]
+        public void ClearKeepingQueuesTheKeptLinesAgainInTheirOrder()
+        {
+            var queue = new EventQueue(dir, clock, log);
+            queue.Append(Line(2), false);
+            queue.Append(Line(3), false);
+            queue.Seal();
+            queue.Append(Line(4), false);
+            queue.Append(Line(5), false);
+            queue.Persist();
+            queue.Append(Line(6), false);
+            queue.Append(Line(7), false);
+
+            queue.ClearKeeping(line => (long)JsonReader.TryParseObject(line)["n"] % 2 == 0, new[] { Line(0), Line(1) });
+
+            Assert.That(Drain(queue), Is.EqualTo(new[] { Line(0), Line(2), Line(4), Line(6) }));
+        }
+
         /* Scenario Q9a: making room from a batch that cannot be deleted leaves it whole and no kept copy beside it. */
         [Test]
         public void MakingRoomFromABatchThatCannotBeDeletedLeavesItWhole()

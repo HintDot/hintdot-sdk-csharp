@@ -27,6 +27,32 @@ namespace HintDotSdk.Core
         /// the dispatcher's lock and on the thread the answer came on. <c>null</c> to ignore it.
         /// </summary>
         public Action<long> DataEpoch;
+
+        /// <summary>
+        /// Told the app's data epoch and the refused batch's lines when the server refused a batch made for another
+        /// epoch (HTTP 409, <c>DATA_EPOCH_CHANGED</c>): the app's data was deleted there. The batch is out of the queue
+        /// by then, and <see cref="Dropped"/> is not told of it: the listener decides what of it to queue again.
+        /// Outside the dispatcher's lock and on the thread the answer came on. <c>null</c> to ignore it.
+        /// </summary>
+        public Action<long, IReadOnlyList<string>> DataEpochChanged;
+
+        /// <summary>
+        /// The app's data epoch each batch is made for, read as each envelope is built, from any thread and under the
+        /// dispatcher's lock, so it must not lock. <c>null</c>, or a <c>null</c> answer: the batch names none.
+        /// </summary>
+        public Func<long?> KnownDataEpoch;
+
+        /// <summary>
+        /// Told the lines of each batch the server stored and the indices among them it refused, outside the
+        /// dispatcher's lock and on the thread the answer came on, a quit's answers included. <c>null</c> to ignore it.
+        /// </summary>
+        public Action<IReadOnlyList<string>, ICollection<int>> Stored;
+
+        /// <summary>
+        /// Told the lines of each batch dropped unsent (refused whole but for deleted data, or an event too large), outside the dispatcher's
+        /// lock and on the thread the answer came on. <c>null</c> to ignore it.
+        /// </summary>
+        public Action<IReadOnlyList<string>> Dropped;
     }
 
     /// <summary>
@@ -226,7 +252,14 @@ namespace HintDotSdk.Core
                 bool goOn = false;
                 quitTransport.Post(settings.Url, body, result =>
                 {
-                    goOn = QuitAnswered(file, result);
+                    Outcome outcome = QuitAnswered(file, result);
+                    goOn = outcome.Gone;
+                    if (outcome.EpochChanged.HasValue)
+                    {
+                        settings.DataEpochChanged?.Invoke(outcome.EpochChanged.Value, outcome.RefusedLines);
+                    }
+
+                    Tell(outcome);
                     answered.Set();
                 });
 
@@ -281,8 +314,8 @@ namespace HintDotSdk.Core
             return queue.Oldest(onTheWire?.Name);
         }
 
-        /* Applies the answer to a quit's request: true when the batch is gone and the next may go. */
-        private bool QuitAnswered(QueuedFile file, HttpResult result)
+        /* Applies the answer to a quit's request. Gone: the batch is gone and the next may go. */
+        private Outcome QuitAnswered(QueuedFile file, HttpResult result)
         {
             lock (gate)
             {
@@ -290,23 +323,63 @@ namespace HintDotSdk.Core
                 if (action == SendAction.Delete)
                 {
                     Info("Sent " + file.Lines.Count + " event(s) on quit: HTTP " + result.Status + ".");
-                    LogRefused(file, AnswerData(result.Body));
+                    Dictionary<string, object> data = AnswerData(result.Body);
+                    LogRefused(file, data);
                     Remove(file);
-                    return true;
+                    return new Outcome { Gone = true, Stored = file, Refused = RefusedIndices(data) };
                 }
 
                 if (action == SendAction.Drop)
                 {
-                    log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
-                             + result.Status + "; it was dropped.");
+                    long? changed = ChangedEpoch(result);
+                    if (changed.HasValue)
+                    {
+                        Info("The app's data was deleted on the server: a batch of " + file.Lines.Count
+                             + " event(s) made for it was dropped on quit.");
+                    }
+                    else
+                    {
+                        log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
+                                 + result.Status + "; it was dropped.");
+                    }
+
                     Remove(file);
-                    return true;
+                    return changed.HasValue
+                        ? new Outcome { Gone = true, EpochChanged = changed, RefusedLines = file.Lines }
+                        : new Outcome { Gone = true, Dropped = file };
                 }
 
                 Info("Sending " + file.Lines.Count + " event(s) on quit failed ("
                      + (result.Status == 0 ? "no answer" : "HTTP " + result.Status)
                      + "): the next launch sends them.");
-                return false;
+                return new Outcome();
+            }
+        }
+
+        /* What an answer did to its batch, told to the settings' listeners outside the lock. */
+        private struct Outcome
+        {
+            public bool Gone;
+            public QueuedFile Stored;
+            public ICollection<int> Refused;
+            public QueuedFile Dropped;
+            public long? Epoch;
+            public long? EpochChanged;
+
+            /* The lines of a batch refused for deleted data, handed to DataEpochChanged instead of Dropped. */
+            public IReadOnlyList<string> RefusedLines;
+        }
+
+        private void Tell(Outcome outcome)
+        {
+            if (outcome.Stored != null)
+            {
+                settings.Stored?.Invoke(outcome.Stored.Lines, outcome.Refused);
+            }
+
+            if (outcome.Dropped != null)
+            {
+                settings.Dropped?.Invoke(outcome.Dropped.Lines);
             }
         }
 
@@ -360,17 +433,24 @@ namespace HintDotSdk.Core
 
         private void OnAnswer(QueuedFile file, HttpResult result)
         {
-            long? epoch = Answered(file, result);
-            if (epoch.HasValue)
+            Outcome outcome = Answered(file, result);
+            if (outcome.Epoch.HasValue)
             {
-                settings.DataEpoch?.Invoke(epoch.Value);
+                settings.DataEpoch?.Invoke(outcome.Epoch.Value);
             }
+
+            if (outcome.EpochChanged.HasValue)
+            {
+                settings.DataEpochChanged?.Invoke(outcome.EpochChanged.Value, outcome.RefusedLines);
+            }
+
+            Tell(outcome);
         }
 
-        /* Applies the answer; the data epoch an accepted batch's answer names, else null. */
-        private long? Answered(QueuedFile file, HttpResult result)
+        /* Applies the answer: what it did to the batch, with the data epoch an accepted batch's answer names. */
+        private Outcome Answered(QueuedFile file, HttpResult result)
         {
-            long? epoch = null;
+            var told = new Outcome();
             lock (gate)
             {
                 inFlight = false;
@@ -385,14 +465,35 @@ namespace HintDotSdk.Core
                         Info("Sent " + file.Lines.Count + " event(s): HTTP " + result.Status + ".");
                         Dictionary<string, object> data = AnswerData(result.Body);
                         LogRefused(file, data);
-                        epoch = data != null && data.TryGetValue("data_epoch", out object named) && named is long n
+                        told.Epoch = data != null && data.TryGetValue("data_epoch", out object named) && named is long n
                             ? n
                             : (long?)null;
+                        told.Stored = file;
+                        told.Refused = RefusedIndices(data);
                         Remove(file);
                         break;
                     case SendAction.Drop:
-                        log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
-                                 + result.Status + "; it was dropped.");
+                        told.EpochChanged = ChangedEpoch(result);
+                        if (told.EpochChanged.HasValue)
+                        {
+                            Info("The app's data was deleted on the server: a batch of " + file.Lines.Count
+                                 + " event(s) made for it was dropped.");
+                        }
+                        else
+                        {
+                            log.Warn("The server rejected a batch of " + file.Lines.Count + " event(s) with HTTP "
+                                     + result.Status + "; it was dropped.");
+                        }
+
+                        if (told.EpochChanged.HasValue)
+                        {
+                            told.RefusedLines = file.Lines;
+                        }
+                        else
+                        {
+                            told.Dropped = file;
+                        }
+
                         Remove(file);
                         break;
                     case SendAction.Split:
@@ -404,7 +505,7 @@ namespace HintDotSdk.Core
                             backoffUntil = now + SendPolicy.Backoff(failures, random);
                             Info("A batch of " + file.Lines.Count + " event(s) is too large (HTTP 413) and could not be "
                                  + "split now: next try in " + Seconds(backoffUntil - now) + ".");
-                            return null;
+                            return told;
                         }
 
                         if (outcome == SplitOutcome.Split)
@@ -415,6 +516,7 @@ namespace HintDotSdk.Core
                         if (outcome == SplitOutcome.SingleEvent)
                         {
                             log.Warn("An event is larger than the server accepts (HTTP 413); it was dropped.");
+                            told.Dropped = file;
                             Remove(file);
                         }
 
@@ -423,14 +525,14 @@ namespace HintDotSdk.Core
                         log.Warn("The server does not know this API key (HTTP 401). Sending stops until the next "
                                  + "launch; queued events are kept.");
                         stopped = true;
-                        return null;
+                        return told;
                     case SendAction.Retry:
                         failures++;
                         backoffUntil = now + decision.Delay;
                         Info("Sending " + file.Lines.Count + " event(s) failed ("
                              + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + "): next try in "
                              + Seconds(decision.Delay) + ".");
-                        return null;
+                        return told;
                 }
 
                 /*
@@ -444,7 +546,7 @@ namespace HintDotSdk.Core
                     : now + settings.Interval;
             }
 
-            return epoch;
+            return told;
         }
 
         /* Takes a sent or dropped batch away: a held event from memory, a queued batch from disk. Under the lock. */
@@ -490,6 +592,46 @@ namespace HintDotSdk.Core
             }
         }
 
+        /* The indices of the batch's events the answer names as refused; empty when none or not that shape. */
+        private static ICollection<int> RefusedIndices(Dictionary<string, object> data)
+        {
+            var indices = new HashSet<int>();
+            if (data == null || !(data.TryGetValue("refused", out object list) && list is List<object> refused))
+            {
+                return indices;
+            }
+
+            foreach (object item in refused)
+            {
+                if (item is Dictionary<string, object> entry && entry.TryGetValue("index", out object at) && at is long n
+                    && n >= 0 && n <= int.MaxValue)
+                {
+                    indices.Add((int)n);
+                }
+            }
+
+            return indices;
+        }
+
+        /* The app's data epoch a refusal names when the batch was made for another one (409 DATA_EPOCH_CHANGED), else null. */
+        private static long? ChangedEpoch(HttpResult result)
+        {
+            if (result.Status != 409 || result.Body == null)
+            {
+                return null;
+            }
+
+            Dictionary<string, object> answer = JsonReader.TryParseObject(result.Body);
+            if (answer == null || !(answer.TryGetValue("code", out object code) && code as string == "DATA_EPOCH_CHANGED")
+                || !(answer.TryGetValue("args", out object args) && args is Dictionary<string, object> named)
+                || !(named.TryGetValue("dataEpoch", out object epoch) && epoch is long value))
+            {
+                return null;
+            }
+
+            return value;
+        }
+
         /* The answer's data object, or null when the body is not JSON of the server's envelope. */
         private static Dictionary<string, object> AnswerData(string body)
         {
@@ -525,6 +667,12 @@ namespace HintDotSdk.Core
             JsonWriter.AppendString(text, HintDotEvent.Iso(now));
             text.Append(",\"sdk\":");
             JsonWriter.AppendString(text, settings.Sdk);
+            long? epoch = settings.KnownDataEpoch?.Invoke();
+            if (epoch.HasValue)
+            {
+                text.Append(",\"data_epoch\":").Append(epoch.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+
             text.Append(",\"events\":[");
             for (int i = 0; i < file.Lines.Count; i++)
             {

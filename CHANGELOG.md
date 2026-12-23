@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **An idea category for feedback:** `FeedbackRules.Idea` (`"idea"`) beside `Bug` and `Other`, for a feature or a
+  change the player asks for.
+- **The app's data deleted on HintDot starts the install again:** every batch names the data epoch it was made for. A batch the server
+  refuses as made for deleted data (HTTP 409, `DATA_EPOCH_CHANGED`) drops what was queued but the players' feedback messages, which go again with their screenshots (one written offline after the deletion is kept), ends the open session
+  without a `session_end` and starts a new one at the next tick, event or return to the front, with `session_start`,
+  `session_num` 1 and `first_launch`, under the same install id. Stability, Retention and the first-session funnel see
+  the player again without a restart of the game.
+- **A screenshot with a feedback message:** `HintDotClient.KeepScreenshot` keeps the JPEG the engine layer took, and
+  `SendFeedback(..., attachScreenshot: true)` sends it. The picture goes in its own request once the server stored the
+  message, and is dropped with a message that was refused. With consent it waits on disk while offline and goes at the
+  next launch, at most 3 waiting. Without consent it stays in memory only. A "no" or an opt-out drops every picture
+  that waits, in memory too. A picture the server would refuse (not a JPEG, over 1 MB, a side over 4,096 pixels) is not
+  sent, with a warning, and the message still goes.
+- **`ITransport.PostJpeg`:** a new member for the upload. A transport of your own implements it.
+- **`ScreenshotMarkup`:** the player's marks on a screenshot before it is sent, on raw RGBA pixels: pen strokes, opaque
+  boxes that hide a part, Undo and Clear, and the mapping of a point on screen to the picture's pixels.
+
 ## 0.1.0-rc.7
 
 - **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).

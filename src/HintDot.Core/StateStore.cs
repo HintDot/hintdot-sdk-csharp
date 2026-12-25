@@ -123,6 +123,16 @@ namespace HintDotSdk.Core
                     session["quality"] = state.Session.Quality;
                 }
 
+                if (state.Session.Memory != null)
+                {
+                    session["memory"] = ToJson(state.Session.Memory);
+                }
+
+                if (state.Session.Start != null)
+                {
+                    session["start"] = ToJson(state.Session.Start);
+                }
+
                 json["session"] = session;
             }
 
@@ -176,6 +186,8 @@ namespace HintDotSdk.Core
                         StalledSince = Time(Text(session, "stalled_since")),
                         FrameSeconds = Counts(session, "frame_seconds"),
                         Quality = Text(session, "quality"),
+                        Memory = Memory(session),
+                        Start = Start(session),
                     };
                 }
             }
@@ -183,6 +195,78 @@ namespace HintDotSdk.Core
             state.Levels = Levels(json);
             state.DataEpoch = json.TryGetValue("data_epoch", out object epoch) && epoch is long e ? e : (long?)null;
             return state;
+        }
+
+        private static Dictionary<string, object> ToJson(MemorySnapshot memory)
+        {
+            return new Dictionary<string, object>
+            {
+                ["peak_mb"] = memory.PeakMb,
+                ["committed_peak_mb"] = memory.CommittedPeakMb,
+                ["steps"] = memory.Steps,
+            };
+        }
+
+        private static Dictionary<string, object> ToJson(GameStart start)
+        {
+            return new Dictionary<string, object>
+            {
+                ["stage"] = start.Stage,
+                ["first_frame_ms"] = start.FirstFrameMs,
+                ["ready_ms"] = start.ReadyMs,
+                ["first_of_build"] = start.FirstOfBuild,
+            };
+        }
+
+        /* The memory as saved. Null without it (a file of an older SDK) or with a step that cannot be one. */
+        private static MemorySnapshot Memory(Dictionary<string, object> session)
+        {
+            if (!session.TryGetValue("memory", out object value) || !(value is Dictionary<string, object> saved)
+                || !saved.TryGetValue("steps", out object raw) || !(raw is Dictionary<string, object> steps))
+            {
+                return null;
+            }
+
+            var memory = new MemorySnapshot
+            {
+                PeakMb = Number(saved, "peak_mb"),
+                CommittedPeakMb = Number(saved, "committed_peak_mb"),
+            };
+            foreach (KeyValuePair<string, object> step in steps)
+            {
+                if (!int.TryParse(step.Key, NumberStyles.None, CultureInfo.InvariantCulture, out int number)
+                    || number > MemoryStats.MaxStep || !(step.Value is long count) || count <= 0)
+                {
+                    return null;
+                }
+
+                memory.Steps[number] = count;
+            }
+
+            return memory.PeakMb > 0 && memory.Steps.Count > 0 ? memory : null;
+        }
+
+        /* The start as saved. Null without it (a file of an older SDK) or with a stage that is none. */
+        private static GameStart Start(Dictionary<string, object> session)
+        {
+            if (!session.TryGetValue("start", out object value) || !(value is Dictionary<string, object> saved))
+            {
+                return null;
+            }
+
+            long stage = Number(saved, "stage");
+            if (stage < GameStart.Began || stage > GameStart.Ready)
+            {
+                return null;
+            }
+
+            return new GameStart
+            {
+                Stage = (int)stage,
+                FirstFrameMs = GameStart.InRange(Number(saved, "first_frame_ms")),
+                ReadyMs = GameStart.InRange(Number(saved, "ready_ms")),
+                FirstOfBuild = saved.TryGetValue("first_of_build", out object first) && first is bool b && b,
+            };
         }
 
         /*

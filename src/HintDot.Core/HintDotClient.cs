@@ -17,7 +17,8 @@ namespace HintDotSdk.Core
     /// <para>
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
-    /// <see cref="Frame"/> once per rendered frame counts the frame rate.
+    /// <see cref="Frame"/> once per rendered frame counts the frame rate, <see cref="Memory"/> beside it the memory.
+    /// <see cref="FirstFrame"/> and <see cref="GameReady"/> time the start of the game.
     /// <see cref="Track"/>, <see cref="ReportError"/>, <see cref="SendFeedback"/> and <see cref="AddLogLine"/> may be
     /// called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
@@ -38,6 +39,12 @@ namespace HintDotSdk.Core
 
         /// <summary>How often the open session is saved for recovery after a crash.</summary>
         public static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// A memory peak this much above the last saved one, in MB, saves the session at once: the jump right before
+        /// an out-of-memory crash is not lost to <see cref="SaveInterval"/>.
+        /// </summary>
+        public const int MemorySaveStepMb = 64;
 
         /// <summary>How often queued events are sent in a release build.</summary>
         public static readonly TimeSpan SendInterval = TimeSpan.FromSeconds(30);
@@ -115,6 +122,16 @@ namespace HintDotSdk.Core
         private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
         private readonly FrameStats frameStats = new FrameStats();
+        private readonly MemoryStats memoryStats = new MemoryStats();
+
+        /* The memory peak in the session as last saved, in MB. */
+        private long savedPeakMb;
+
+        /*
+         * How the game started, held while the first session of the process is open. Null in every other session, and
+         * in a process whose player had not allowed collecting when it began: nothing from before a yes is kept.
+         */
+        private GameStart gameStart;
         private readonly LogTail logTail = new LogTail();
 
         /* When this run's last messages were sent, for FeedbackRules.MaxPerMinute. */
@@ -261,6 +278,15 @@ namespace HintDotSdk.Core
                 }
 
                 StartHelpers();
+                if (config.CollectStartup)
+                {
+                    /* Before Begin, which stores this build as the last one started. */
+                    gameStart = new GameStart
+                    {
+                        FirstOfBuild = !string.IsNullOrEmpty(config.Build) && state.Build != config.Build,
+                    };
+                }
+
                 Begin(host.Clock.UtcNow);
             }
         }
@@ -515,6 +541,7 @@ namespace HintDotSdk.Core
             state.FirstLaunchSent = false;
             state.SessionCount = 0;
             tracker.End();
+            gameStart = null;
             state.Session = null;
             Info("The app's data was deleted on the server: the next session starts as the install's first.");
         }
@@ -972,6 +999,7 @@ namespace HintDotSdk.Core
                 {
                     /* Refused or withdrawn: nothing queued leaves the device, and nothing more is collected. */
                     tracker.End();
+                    gameStart = null;
                     queue.Clear();
                     attachments.Clear();
                     DropKeptSave();
@@ -1014,6 +1042,7 @@ namespace HintDotSdk.Core
                 if (optedOut)
                 {
                     tracker.End();
+                    gameStart = null;
                     queue.Clear();
                     attachments.Clear();
                     DropKeptSave();
@@ -1120,6 +1149,72 @@ namespace HintDotSdk.Core
                 }
 
                 frameStats.Frame(host.Clock.UtcNow, tracker.Active && !loading);
+            }
+        }
+
+        /// <summary>
+        /// Hands in the memory the game takes, in bytes: <paramref name="usedBytes"/> what the process holds in RAM,
+        /// <paramref name="committedBytes"/> what the system promised it. May be called every frame, one reading a
+        /// second counts. 0 or less is no reading. A peak <see cref="MemorySaveStepMb"/> MB above the last saved one
+        /// saves the session at once. Does nothing when <see cref="HintDotConfig.CollectMemory"/> is off.
+        /// </summary>
+        public void Memory(long usedBytes, long committedBytes)
+        {
+            if (!config.CollectMemory)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                if (!Open() || !Collecting || tracker.Current == null)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                if (memoryStats.Add(now, usedBytes, committedBytes) && memoryStats.PeakMb >= savedPeakMb + MemorySaveStepMb)
+                {
+                    SaveSession(now);
+                }
+            }
+        }
+
+        /// <summary>
+        /// The first frame after the game's first scene is loaded, <paramref name="processAgeMs"/> milliseconds after
+        /// the process started (<see cref="ProcessAge"/>), <c>null</c> when that is not known. Sent on
+        /// <c>session_end</c> of the session the process began with, and saved at once. Only the first call counts.
+        /// Ignored in any other session, and in a process that began without the player's permission to collect.
+        /// </summary>
+        public void FirstFrame(long? processAgeMs)
+        {
+            MarkStart(GameStart.FirstFrame, processAgeMs);
+        }
+
+        /// <summary>
+        /// The player can play now, usually the menu is up. <paramref name="processAgeMs"/> and everything else as in
+        /// <see cref="FirstFrame"/>. Only the first call counts, so a game may call it each time its menu opens.
+        /// </summary>
+        public void GameReady(long? processAgeMs)
+        {
+            MarkStart(GameStart.Ready, processAgeMs);
+        }
+
+        private void MarkStart(int stage, long? processAgeMs)
+        {
+            lock (gate)
+            {
+                if (!Open() || !Collecting || gameStart == null || tracker.Current == null)
+                {
+                    return;
+                }
+
+                if (!gameStart.Reach(stage, processAgeMs))
+                {
+                    return;
+                }
+
+                SaveSession(host.Clock.UtcNow);
             }
         }
 
@@ -1422,6 +1517,7 @@ namespace HintDotSdk.Core
                 open.StalledSince = since;
                 state.Session = open;
                 Save();
+                savedPeakMb = memoryStats.PeakMb;
                 stallRecorded = true;
                 return true;
             }
@@ -1479,6 +1575,8 @@ namespace HintDotSdk.Core
             warnings.Reset();
             logs.Reset();
             frameStats.Reset();
+            memoryStats.Reset();
+            savedPeakMb = 0;
             var device = new Dictionary<string, object>();
             try
             {
@@ -1529,7 +1627,8 @@ namespace HintDotSdk.Core
                 return;
             }
 
-            AddFrames(ended);
+            AddMeasures(ended);
+            gameStart = null;
             Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);
             state.Session = null;
             Save();
@@ -1539,25 +1638,28 @@ namespace HintDotSdk.Core
         {
             state.Session = Snapshot();
             Save();
+            savedPeakMb = memoryStats.PeakMb;
             lastSave = now;
         }
 
-        /* The open session as it is saved: with the frames counted so far and the quality level. Null when none is open. */
+        /* The open session as it is saved: with the frames, memory and start so far and the quality level. Null when none is open. */
         private SessionSnapshot Snapshot()
         {
             SessionSnapshot open = tracker.Current;
             if (open != null)
             {
-                AddFrames(open);
+                AddMeasures(open);
             }
 
             return open;
         }
 
-        private void AddFrames(SessionSnapshot session)
+        private void AddMeasures(SessionSnapshot session)
         {
             session.FrameSeconds = config.CollectFps ? frameStats.Histogram() : null;
             session.Quality = quality;
+            session.Memory = memoryStats.Snapshot();
+            session.Start = gameStart?.Copy();
         }
 
         /* Queues an event; returns its id. */
@@ -1626,8 +1728,8 @@ namespace HintDotSdk.Core
 
         /*
          * duration_ms is the span from session_start to session_end, the number a reader checks against the
-         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate and
-         * quality level are the session's as last counted or saved.
+         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate,
+         * memory, start and quality level are the session's as last counted or saved.
          */
         private static Dictionary<string, object> SessionEndProps(SessionSnapshot ended, DateTime at, string reason)
         {
@@ -1639,6 +1741,8 @@ namespace HintDotSdk.Core
                 ["reason"] = reason,
             };
             FrameStats.AddProps(ended.FrameSeconds, props);
+            MemoryStats.AddProps(ended.Memory, props);
+            GameStart.AddProps(ended.Start, props);
             if (ended.Quality != null)
             {
                 props["quality"] = ended.Quality;

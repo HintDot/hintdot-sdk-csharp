@@ -48,6 +48,12 @@ namespace HintDotSdk.Core
 
         /// <summary>The game's quality level as last handed in (<see cref="HintDotClient.SetQuality"/>). <c>null</c> when none was.</summary>
         public string Quality;
+
+        /// <summary>The memory the game took, so a recovered session sends it. <c>null</c> when none was read.</summary>
+        public MemorySnapshot Memory;
+
+        /// <summary>How the game started. <c>null</c> for a session that did not begin with its process.</summary>
+        public GameStart Start;
     }
 
     /// <summary>What the SDK keeps between launches in <c>state.json</c>.</summary>

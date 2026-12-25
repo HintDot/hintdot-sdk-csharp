@@ -114,6 +114,18 @@ namespace HintDotSdk.Core
         public bool CollectFps = true;
 
         /// <summary>
+        /// Whether <see cref="HintDotClient.Memory"/> counts readings, so <c>session_end</c> carries the memory the
+        /// game took. On by default: one reading a second.
+        /// </summary>
+        public bool CollectMemory = true;
+
+        /// <summary>
+        /// Whether the first session of a process carries how the game started
+        /// (<see cref="HintDotClient.FirstFrame"/>, <see cref="HintDotClient.GameReady"/>). On by default.
+        /// </summary>
+        public bool CollectStartup = true;
+
+        /// <summary>
         /// Whether a feedback message's save file waits for an unmetered connection (Wi-Fi, Ethernet) before it is
         /// uploaded, so a player's mobile data is not spent on up to 50 MB. On by default. The message and its
         /// screenshot never wait. See <see cref="HintDotHost.IsUnmetered"/>.

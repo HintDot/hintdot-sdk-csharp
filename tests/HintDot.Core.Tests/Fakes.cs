@@ -200,7 +200,8 @@ namespace HintDotSdk.Core.Tests
             HintDotMode mode, string version = "1.0.0", Func<bool> isOnline = null, string build = null,
             string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
             HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null,
-            Func<string, EventQueue> makeQueue = null, Func<bool> isUnmetered = null, bool savesOnWifiOnly = true)
+            Func<string, EventQueue> makeQueue = null, Func<bool> isUnmetered = null, bool savesOnWifiOnly = true,
+            bool collectMemory = true, bool collectStartup = true)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -217,6 +218,8 @@ namespace HintDotSdk.Core.Tests
                     ReportLevel = level,
                     VerboseLog = verbose,
                     CollectFps = collectFps,
+                    CollectMemory = collectMemory,
+                    CollectStartup = collectStartup,
                     SaveFilesOnWifiOnly = savesOnWifiOnly,
                 },
                 new HintDotHost

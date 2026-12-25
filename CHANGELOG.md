@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The memory the game takes:** `HintDotClient.Memory` takes a reading a second, and `session_end` carries the highest
+  one, the median and the number of seconds (`mem_peak_mb`, `mem_median_mb`, `mem_seconds`), and the highest committed
+  memory where the system tells it (`mem_committed_peak_mb`). A jump of 64 MB is saved at once, so a session that ran out
+  of memory still sends it on the next launch. `HintDotConfig.CollectMemory = false` turns it off.
+- **How the game starts:** `HintDotClient.FirstFrame` and `GameReady` time the start from the start of the process
+  (`ProcessAge`). `session_end` of the first session of a launch carries `start_ms`, `start_ready_ms`, how far the start
+  got (`start_stage`) and whether it was the first launch of the build (`start_first`). In full mode a launch in which
+  the player gives the consent sends none. `HintDotConfig.CollectStartup = false` turns it off.
 - **An idea category for feedback:** `FeedbackRules.Idea` (`"idea"`) beside `Bug` and `Other`, for a feature or a
   change the player asks for.
 - **The app's data deleted on HintDot starts the install again:** every batch names the data epoch it was made for. A batch the server

@@ -201,7 +201,8 @@ namespace HintDotSdk.Core.Tests
             string crashFolder = null, bool watchHangs = false, bool verbose = false, bool collectFps = true,
             HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null,
             Func<string, EventQueue> makeQueue = null, Func<bool> isUnmetered = null, bool savesOnWifiOnly = true,
-            bool collectMemory = true, bool collectStartup = true)
+            bool collectMemory = true, bool collectStartup = true, int processId = 0,
+            Func<IReadOnlyList<ProcessExit>> recentExits = null)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -236,6 +237,8 @@ namespace HintDotSdk.Core.Tests
                     IsUnmetered = isUnmetered ?? (() => true),
                     CrashFolder = crashFolder,
                     WatchHangs = watchHangs,
+                    ProcessId = processId,
+                    RecentExits = recentExits,
                 },
                 makeQueue);
         }

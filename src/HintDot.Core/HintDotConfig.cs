@@ -201,6 +201,17 @@ namespace HintDotSdk.Core
         /// </summary>
         public string CrashFolder;
 
+        /// <summary>This run's process id where <see cref="RecentExits"/> tells of ended runs, else 0.</summary>
+        public int ProcessId;
+
+        /// <summary>
+        /// The system's records of how recent runs of the game ended (<c>getHistoricalProcessExitReasons</c> on
+        /// Android 11 and later), read once when a session was left open, on the thread that calls
+        /// <see cref="HintDotClient.Start"/>. <c>null</c> where the system keeps none. When it throws, the
+        /// session ends as without records.
+        /// </summary>
+        public Func<IReadOnlyList<ProcessExit>> RecentExits;
+
         /// <summary>
         /// True to watch for freezes (<see cref="HangWatch"/>). False in the Editor, where breakpoints and
         /// domain reloads stop the main thread on purpose. The watch runs on its own thread only when

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Why the system closed the game:** with `HintDotHost.ProcessId` and `RecentExits`, Android's records of ended runs,
+  `session_end` of a session left open says more in `cause`: `crash`, `hang` with `anr: true` when Android closed the game as
+  not responding, and the new `memory` and `user`. `foreground` says whether the player saw the game. `ExitCause` holds the rule.
+- **Freezes the game came back from:** the first tick after 2 seconds or more without one queues a `freeze` event with
+  `duration_ms`, and `loading` when `SetLoading` was on during it. At most 20 a session. A sleeping machine, an
+  unfocused game and the load before the first tick are not freezes. Only with `HintDotHost.WatchHangs`.
+  `HangWatch.Beat` returns the freeze it ended, and `HangWatch.Reset` starts the count again.
 - **The memory the game takes:** `HintDotClient.Memory` takes a reading a second, and `session_end` carries the highest
   one, the median and the number of seconds (`mem_peak_mb`, `mem_median_mb`, `mem_seconds`), and the highest committed
   memory where the system tells it (`mem_committed_peak_mb`). A jump of 64 MB is saved at once, so a session that ran out

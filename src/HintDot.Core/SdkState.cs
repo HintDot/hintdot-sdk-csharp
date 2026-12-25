@@ -41,6 +41,12 @@ namespace HintDotSdk.Core
         public DateTime? StalledSince;
 
         /// <summary>
+        /// The process the session was last saved in (<see cref="HintDotHost.ProcessId"/>), to find the system's
+        /// record of its end. 0 when not known.
+        /// </summary>
+        public int ProcessId;
+
+        /// <summary>
         /// The seconds of play by frames counted in each (<see cref="FrameStats.Histogram"/>), so a recovered
         /// session sends its frame rate. <c>null</c> when none were counted.
         /// </summary>

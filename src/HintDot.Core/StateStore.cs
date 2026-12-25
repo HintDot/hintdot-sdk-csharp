@@ -113,6 +113,11 @@ namespace HintDotSdk.Core
                     session["stalled_since"] = HintDotEvent.Iso(state.Session.StalledSince.Value);
                 }
 
+                if (state.Session.ProcessId != 0)
+                {
+                    session["pid"] = state.Session.ProcessId;
+                }
+
                 if (state.Session.FrameSeconds != null)
                 {
                     session["frame_seconds"] = state.Session.FrameSeconds;
@@ -184,6 +189,7 @@ namespace HintDotSdk.Core
                         EngagedMs = Number(session, "engaged_ms"),
                         NextSeq = Number(session, "next_seq"),
                         StalledSince = Time(Text(session, "stalled_since")),
+                        ProcessId = (int)Number(session, "pid"),
                         FrameSeconds = Counts(session, "frame_seconds"),
                         Quality = Text(session, "quality"),
                         Memory = Memory(session),

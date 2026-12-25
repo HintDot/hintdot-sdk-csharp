@@ -92,6 +92,15 @@ namespace HintDotSdk.Core
         public const string HeartbeatEvent = "heartbeat";
 
         /// <summary>
+        /// The name of the event for a freeze the game came back from: <c>duration_ms</c>, and <c>loading</c> when
+        /// <see cref="SetLoading"/> was on during it. Its time is the last tick before the freeze.
+        /// </summary>
+        public const string FreezeEvent = "freeze";
+
+        /// <summary>The most <see cref="FreezeEvent"/> events a session sends. Further freezes are not reported.</summary>
+        public const int MaxFreezesPerSession = 20;
+
+        /// <summary>
         /// The name of the event a native crash is reported with on the next launch: <c>code</c>,
         /// <c>module</c>, <c>offset</c> and, for an access violation, <c>access</c> and <c>address</c>, with
         /// the crashed run's stack and last log lines.
@@ -154,6 +163,10 @@ namespace HintDotSdk.Core
         private DateTime lastSave;
         private DateTime lastEmit;
         private bool loading;
+
+        /* Loading was on at some moment since the last tick: a blocking load begins and ends between two ticks. */
+        private bool loadedSinceBeat;
+        private int freezesSent;
         private string quality;
 
         /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
@@ -560,7 +573,7 @@ namespace HintDotSdk.Core
                 EndSession("timeout", quietSince.Value);
             }
 
-            if (tracker.Current != null)
+            if (tracker.IsOpen)
             {
                 Heartbeat(true, now);
             }
@@ -1067,7 +1080,8 @@ namespace HintDotSdk.Core
         /// every <see cref="SaveInterval"/>, sends a <c>heartbeat</c> at once when the focused session has
         /// queued nothing for <see cref="HeartbeatInterval"/> and the device is online, and sends when a
         /// send is due. Each call tells the freeze watch (<see cref="HintDotHost.WatchHangs"/>) the main thread
-        /// is alive, so call it from the main thread only.
+        /// is alive, so call it from the main thread only. The tick after a freeze of
+        /// <see cref="HangWatch.SurvivedThreshold"/> or more queues a <see cref="FreezeEvent"/>.
         /// </summary>
         public void Tick()
         {
@@ -1095,21 +1109,21 @@ namespace HintDotSdk.Core
         private void TickCollecting()
         {
             DateTime now = host.Clock.UtcNow;
-            hangs?.Beat(now, tracker.Active);
             DateTime? quietSince = tracker.Advance(now);
+            BeatWatch(now, quietSince.HasValue);
             if (quietSince.HasValue)
             {
                 EndSession("timeout", quietSince.Value);
             }
 
             /* Played with no session open: the app's data was deleted on the server and its session went with it. */
-            if (tracker.Active && tracker.Current == null)
+            if (tracker.Active && !tracker.IsOpen)
             {
                 StartSession(now);
             }
 
             /* Back from a freeze: the stored session must stop saying it is frozen. */
-            if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
+            if (tracker.IsOpen && (stallRecorded || now - lastSave >= SaveInterval))
             {
                 SaveSession(now);
             }
@@ -1117,7 +1131,7 @@ namespace HintDotSdk.Core
             stallRecorded = false;
 
             /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
-            if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
+            if (tracker.Active && tracker.IsOpen && now - lastEmit >= HeartbeatInterval
                 && host.IsOnline())
             {
                 Heartbeat(true, now);
@@ -1127,6 +1141,33 @@ namespace HintDotSdk.Core
             {
                 queue.Persist();
             }
+        }
+
+        /*
+         * Tells the freeze watch the main thread is alive and queues the freeze that ended with it. A silence that
+         * timed the session out is no freeze: the session ends where it began. Under the lock.
+         */
+        private void BeatWatch(DateTime now, bool timedOut)
+        {
+            Freeze? freeze = hangs?.Beat(now, tracker.Active);
+            bool whileLoading = loadedSinceBeat;
+            loadedSinceBeat = loading;
+            if (!freeze.HasValue || timedOut || !tracker.IsOpen || freezesSent >= MaxFreezesPerSession)
+            {
+                return;
+            }
+
+            freezesSent++;
+            var props = new Dictionary<string, object>
+            {
+                ["duration_ms"] = (long)freeze.Value.Duration.TotalMilliseconds,
+            };
+            if (whileLoading)
+            {
+                props["loading"] = true;
+            }
+
+            Emit(FreezeEvent, props, freeze.Value.Since, tracker.Current.Id, tracker.NextSeq());
         }
 
         /// <summary>
@@ -1143,7 +1184,7 @@ namespace HintDotSdk.Core
 
             lock (gate)
             {
-                if (!Open() || !Collecting || tracker.Current == null)
+                if (!Open() || !Collecting || !tracker.IsOpen)
                 {
                     return;
                 }
@@ -1167,7 +1208,7 @@ namespace HintDotSdk.Core
 
             lock (gate)
             {
-                if (!Open() || !Collecting || tracker.Current == null)
+                if (!Open() || !Collecting || !tracker.IsOpen)
                 {
                     return;
                 }
@@ -1204,7 +1245,7 @@ namespace HintDotSdk.Core
         {
             lock (gate)
             {
-                if (!Open() || !Collecting || gameStart == null || tracker.Current == null)
+                if (!Open() || !Collecting || gameStart == null || !tracker.IsOpen)
                 {
                     return;
                 }
@@ -1220,8 +1261,8 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// Marks a load the game blocks on, such as a scene load: <c>true</c> before it, <c>false</c> after it.
-        /// The seconds with any loading in them are left out of the frame rate. Optional: a game that never calls
-        /// it is measured whole.
+        /// The seconds with any loading in them are left out of the frame rate, and a freeze during it is marked
+        /// <c>loading</c>. Optional: a game that never calls it is measured whole.
         /// </summary>
         public void SetLoading(bool isLoading)
         {
@@ -1230,6 +1271,7 @@ namespace HintDotSdk.Core
                 if (loading != isLoading)
                 {
                     loading = isLoading;
+                    loadedSinceBeat |= isLoading;
                     frameStats.Spoil();
                 }
             }
@@ -1300,7 +1342,7 @@ namespace HintDotSdk.Core
                 collecting = Collecting;
                 closed = true;
                 hangs?.Dispose();
-                if (tracker.Current != null)
+                if (tracker.IsOpen)
                 {
                     DateTime now = host.Clock.UtcNow;
                     DateTime? quietSince = tracker.Advance(now);
@@ -1365,18 +1407,18 @@ namespace HintDotSdk.Core
                 bool wasActive = tracker.Active;
                 DateTime? quietSince = change(now);
                 frameStats.Spoil();
-                hangs?.Beat(now, tracker.Active);
+                BeatWatch(now, quietSince.HasValue);
                 if (quietSince.HasValue)
                 {
                     EndSession("timeout", quietSince.Value);
                 }
 
                 send = !tracker.Active;
-                if (tracker.Active && tracker.Current == null)
+                if (tracker.Active && !tracker.IsOpen)
                 {
                     StartSession(now);
                 }
-                else if (send && tracker.Current != null)
+                else if (send && tracker.IsOpen)
                 {
                     /* Once per step away: losing focus and then pausing is one absence. */
                     if (wasActive)
@@ -1409,8 +1451,19 @@ namespace HintDotSdk.Core
                 /* Killed, frozen or crashed: the session ends where it was last saved. */
                 Dictionary<string, object> props = SessionEndProps(left, left.LastActivity, "recovered");
                 CrashInfo crash = CrashReports.FindBetween(host.CrashFolder, left.StartedAt, now);
-                props["cause"] = crash != null ? "crash" : left.StalledSince.HasValue ? "hang" : "unknown";
-                if (crash == null && left.StalledSince.HasValue)
+                ExitCause cause = ExitCause.Of(crash != null, ExitOf(left), left.StalledSince.HasValue);
+                props["cause"] = cause.Cause;
+                if (cause.Anr)
+                {
+                    props["anr"] = true;
+                }
+
+                if (cause.Foreground.HasValue)
+                {
+                    props["foreground"] = cause.Foreground.Value;
+                }
+
+                if (cause.Cause == "hang" && left.StalledSince.HasValue)
                 {
                     props["stalled_at"] = HintDotEvent.Iso(left.StalledSince.Value);
                 }
@@ -1441,6 +1494,25 @@ namespace HintDotSdk.Core
             if (!string.IsNullOrEmpty(config.Build)) state.Build = config.Build;
             Save();
             dispatcher.Flush();
+        }
+
+        /* The system's record of the run the session was left open in, null for none or when it cannot be read. */
+        private ProcessExit ExitOf(SessionSnapshot left)
+        {
+            if (host.RecentExits == null || left.ProcessId == 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return ExitCause.Find(host.RecentExits(), left);
+            }
+            catch (Exception e)
+            {
+                log.Warn("Could not read how the last run ended: " + e.Message);
+                return null;
+            }
         }
 
         /*
@@ -1487,7 +1559,7 @@ namespace HintDotSdk.Core
             if (hangs == null && host.WatchHangs)
             {
                 hangs = new HangWatch(host.Clock, RecordStall);
-                hangs.Beat(host.Clock.UtcNow, tracker.Active);
+                hangs.Reset(host.Clock.UtcNow, tracker.Active);
                 if (host.BackgroundWrites)
                 {
                     hangs.Run();
@@ -1561,7 +1633,7 @@ namespace HintDotSdk.Core
                 EndSession("timeout", quietSince.Value);
             }
 
-            if (tracker.Current == null)
+            if (!tracker.IsOpen)
             {
                 StartSession(now);
             }
@@ -1577,6 +1649,8 @@ namespace HintDotSdk.Core
             frameStats.Reset();
             memoryStats.Reset();
             savedPeakMb = 0;
+            freezesSent = 0;
+            hangs?.Reset(now, tracker.Active);
             var device = new Dictionary<string, object>();
             try
             {
@@ -1648,6 +1722,7 @@ namespace HintDotSdk.Core
             SessionSnapshot open = tracker.Current;
             if (open != null)
             {
+                open.ProcessId = host.ProcessId;
                 AddMeasures(open);
             }
 

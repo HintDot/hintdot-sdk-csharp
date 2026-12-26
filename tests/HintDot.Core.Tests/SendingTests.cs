@@ -356,7 +356,7 @@ namespace HintDotSdk.Core.Tests
             transport.Results.Enqueue(new HttpResult(0));
             dispatcher.Flush();
             dispatcher.Tick();
-            Assert.That(log.Infos[1], Does.StartWith("Sending 1 event(s) failed (no answer): next try in "));
+            Assert.That(log.Infos[1], Does.StartWith("Sending 1 event(s) failed: no answer from http://localhost:8080. Next try in "));
 
             online = false;
             clock.Advance(SendPolicy.MaxBackoff);
@@ -492,6 +492,15 @@ namespace HintDotSdk.Core.Tests
             quit.Answer(new HttpResult(202));
             Assert.That(queue.Count(), Is.EqualTo(EventQueue.MaxEventsPerFile),
                 "an answer after the bound still deletes its batch, the newest");
+        }
+
+        /* The address in the log shows a forgotten port, and never a password. */
+        [TestCase(0, "http://192.0.2.10/v1/events", "no answer from http://192.0.2.10")]
+        [TestCase(0, "http://me:secret@host:8080/v1/events", "no answer from http://host:8080")]
+        [TestCase(503, "http://host/v1/events", "HTTP 503")]
+        public void AFailureNamesTheServer(int status, string url, string expected)
+        {
+            Assert.That(SendPolicy.Failure(status, url), Is.EqualTo(expected));
         }
 
         /* Scenario N15. */

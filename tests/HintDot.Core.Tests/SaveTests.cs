@@ -4,6 +4,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using HintDotSdk.Core;
 using NUnit.Framework;
 
@@ -267,42 +269,22 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Saves()[0].FromDisk, Is.True, "with consent it goes from disk");
         }
 
-        /* Scenario P26: random bytes do not compress, so 50 MB and one byte stay over the limit. */
+        /* Scenario P26: how large a save may be is the server's to say. Random bytes do not compress. */
         [Test]
-        public void ASaveOverFiftyMegabytesAfterCompressionIsNotKept()
+        public void ASaveOfAnySizeIsCapturedAndOffered()
         {
             HintDotClient client = Collecting();
-            var large = new byte[SaveCapture.MaxBytes + 1];
+            var large = new byte[51 * 1024 * 1024];
             new Random(7).NextBytes(large);
             client.SetFeedbackSaveProvider(() => HintDotSave.FromBytes("huge.sav", large));
 
-            Assert.That(Capture(client), Is.EqualTo(-1));
-            Assert.That(log.Warnings.Last(), Does.Contain("larger than 50 MB"));
+            Assert.That(Capture(client), Is.GreaterThan(50L * 1024 * 1024));
+            transport.FileAnswer = _ => new HttpResult(413, null, "{\"message\":\"This file is at most 50 MB.\"}");
             SendAndStore(client);
             client.Tick();
-            Assert.That(Saves(), Is.Empty);
-            Assert.That(SaveFiles(client), Is.Empty);
-        }
-
-        /* Scenario P26: random bytes do not compress, so the gzip passes 50 MB well before the file's end. */
-        [Test]
-        public void ACompressionPastTheLimitStopsReadingTheFile()
-        {
-            Directory.CreateDirectory(temp.Path);
-            string file = Path.Combine(temp.Path, "huge.sav");
-            var large = new byte[SaveCapture.MaxBytes + 10 * 1024 * 1024];
-            new Random(7).NextBytes(large);
-            File.WriteAllBytes(file, large);
-            ReadCounter source = null;
-            var capture = new SaveCapture("0190a000-0000-7000-8000-000000000001", "huge.sav");
-
-            long size = capture.Compress(HintDotSave.FromFile(file), Path.Combine(temp.Path, "v"), false, clock.UtcNow,
-                log, path => source = new ReadCounter(SaveCapture.OpenSource(path)));
-
-            Assert.That(size, Is.EqualTo(-1));
-            Assert.That(log.Warnings.Last(), Does.Contain("larger than 50 MB"));
-            Assert.That(source, Is.Not.Null, "the file is read as a stream");
-            Assert.That(source.BytesRead, Is.GreaterThan(0).And.LessThan(large.Length), "not read to its end");
+            Assert.That(Saves(), Has.Count.EqualTo(1));
+            Assert.That(log.Warnings.Single(), Does.Contain("This file is at most 50 MB."));
+            Assert.That(SaveFiles(client), Is.Empty, "dropped, not tried again");
         }
 
         /* Scenario P31. */
@@ -392,7 +374,8 @@ namespace HintDotSdk.Core.Tests
         public void ASaveStillCompressingWaitsAndGoesOnceReady()
         {
             var uploads = new AttachmentUploads(Path.Combine(temp.Path, "s"), Path.Combine(temp.Path, "v"),
-                "http://localhost:8080", "key", transport, clock, () => true, () => true, log, new Random(1), _ => { });
+                "http://localhost:8080", "key", transport, clock, () => true, () => true, log, new Random(1), _ => { },
+                long.MaxValue);
             var capture = new SaveCapture("0190a000-0000-7000-8000-000000000001", "slot1.sav");
             string id = "0190a000-0000-7000-8000-000000000002";
             uploads.AddSave(id, capture);
@@ -445,11 +428,17 @@ namespace HintDotSdk.Core.Tests
             Assert.That(Saves(), Has.Count.EqualTo(1));
         }
 
-        /* Scenario P30. */
-        [Test]
-        public void ANewerSaveDropsTheOlderWaitingOne()
+        /* Scenario P30: the saves of several messages wait together, with consent on disk, without it in memory. */
+        [TestCase(true)]
+        [TestCase(false)]
+        public void TheSavesOfSeveralMessagesWaitTogether(bool consent)
         {
-            HintDotClient client = Collecting();
+            HintDotClient client = consent ? Collecting() : Client();
+            if (!consent)
+            {
+                client.Start();
+            }
+
             online = false;
             string content = "first";
             client.SetFeedbackSaveProvider(() => HintDotSave.FromBytes("slot1.sav", Bytes(content)));
@@ -459,12 +448,173 @@ namespace HintDotSdk.Core.Tests
             Capture(client);
             client.SendFeedback("Two", attachSave: true);
 
-            Assert.That(log.Warnings.Last(), Does.Contain("More than 1 feedback save file wait"));
+            Assert.That(log.Warnings, Is.Empty);
             online = true;
+            for (int i = 0; i < 6; i++)
+            {
+                client.Tick();
+                while (transport.Waiting)
+                {
+                    transport.Answer(new HttpResult(202));
+                }
+            }
+
+            Assert.That(Saves().Select(s => Encoding.UTF8.GetString(Gunzip(s.Body))), Is.EqualTo(new[] { "first", "second" }));
+        }
+
+        /* Scenario P30: within one message the save goes before its picture, and a compressing save counts once ready. */
+        [Test]
+        public void WhenOneMessagesFilesDoNotFitItsSaveGoesFirst()
+        {
+            var uploads = new AttachmentUploads(Path.Combine(temp.Path, "s"), Path.Combine(temp.Path, "v"),
+                "http://localhost:8080", "key", transport, clock, () => true, () => true, log, new Random(1), _ => { },
+                1000);
+            var noise = new byte[900];
+            new Random(7).NextBytes(noise);
+            var capture = new SaveCapture("0190a000-0000-7000-8000-000000000001", "slot1.sav");
+            uploads.AddScreenshot("0190a000-0000-7000-8000-000000000002", ScreenshotTests.Jpeg(size: 300), true);
+            uploads.AddSave("0190a000-0000-7000-8000-000000000002", capture);
+            uploads.AddScreenshot("0190a000-0000-7000-8000-000000000003", ScreenshotTests.Jpeg(size: 300), true);
+            Assert.That(uploads.Count, Is.EqualTo(3), "its size is not known yet");
+
+            capture.Compress(HintDotSave.FromBytes("slot1.sav", noise), Path.Combine(temp.Path, "v"), true,
+                clock.UtcNow, log);
+            uploads.Tick();
+            Assert.That(uploads.SaveCount, Is.EqualTo(0));
+            Assert.That(uploads.Count, Is.EqualTo(2));
+        }
+
+        /* Scenario P33: a save that takes the game long never holds the message, and follows it once it is there. */
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ASaveTheGameIsStillMakingFollowsItsMessage(bool consent)
+        {
+            HintDotClient client = consent ? Collecting() : Client();
+            if (!consent)
+            {
+                client.Start();
+            }
+
+            var making = new TaskCompletionSource<HintDotSave>();
+            client.SetFeedbackSaveProviderAsync(_ => making.Task);
+            Assert.That(Capture(client), Is.EqualTo(-2), "not known yet");
+            string id = SendAndStore(client);
+            client.Tick();
+            Assert.That(Saves(), Is.Empty);
+
+            clock.Advance(TimeSpan.FromMinutes(3));
+            making.SetResult(HintDotSave.FromBytes("world.sav", Bytes("big world")));
+            client.Tick();
+            Assert.That(Saves(), Has.Count.EqualTo(1));
+            Assert.That(Saves()[0].Url, Does.EndWith(id + "/save"));
+            Assert.That(Saves()[0].Headers["X-File-Name"], Is.EqualTo("world.sav"));
+            Assert.That(Saves()[0].FromDisk, Is.EqualTo(consent));
+            Assert.That(Gunzip(Saves()[0].Body), Is.EqualTo(Bytes("big world")));
+        }
+
+        /* Scenario P33: an async provider that fails, is cancelled or has no save gives -1, as a plain one. */
+        [Test]
+        public void AnAsyncProviderWithoutASaveGivesMinusOne()
+        {
+            HintDotClient client = Collecting();
+            client.SetFeedbackSaveProviderAsync(_ => Task.FromException<HintDotSave>(new IOException("disk full")));
+            Assert.That(Capture(client), Is.EqualTo(-1));
+            Assert.That(log.Warnings.Last(), Does.Contain("disk full"));
+            client.SetFeedbackSaveProviderAsync(_ => throw new InvalidOperationException("no world"));
+            Assert.That(Capture(client), Is.EqualTo(-1));
+            Assert.That(log.Warnings.Last(), Does.Contain("no world"));
+            int warned = log.Warnings.Count;
+            client.SetFeedbackSaveProviderAsync(_ => Task.FromResult<HintDotSave>(null));
+            Assert.That(Capture(client), Is.EqualTo(-1));
+            client.SetFeedbackSaveProviderAsync(_ => Task.FromCanceled<HintDotSave>(new CancellationToken(true)));
+            Assert.That(Capture(client), Is.EqualTo(-1));
+            Assert.That(log.Warnings, Has.Count.EqualTo(warned), "no save now, or one given up, is no problem");
+            SendAndStore(client);
+            client.Tick();
+            Assert.That(Saves(), Is.Empty);
+        }
+
+        /* Scenario P33: the last provider set is the one that counts, whichever kind it is, and null removes it. */
+        [Test]
+        public void TheLastProviderSetCounts()
+        {
+            HintDotClient client = Collecting();
+            client.SetFeedbackSaveProviderAsync(_ => Task.FromResult(HintDotSave.FromBytes("a", Bytes("async"))));
+            client.SetFeedbackSaveProvider(() => HintDotSave.FromBytes("b", Bytes("plain")));
+            Capture(client);
+            SendAndStore(client);
+            client.Tick();
+            Assert.That(Gunzip(Saves()[0].Body), Is.EqualTo(Bytes("plain")));
+            client.SetFeedbackSaveProviderAsync(null);
+            Assert.That(Capture(client), Is.EqualTo(-1));
+        }
+
+        /* Scenario P34: the player closed the form. The picture and the save go at once, a save being made is told to stop. */
+        [Test]
+        public void ADiscardDropsThePictureAndTheSave()
+        {
+            HintDotClient client = Collecting();
+            client.SetFeedbackSaveProvider(() => HintDotSave.FromBytes("slot1.sav", Bytes("x")));
+            Capture(client);
+            client.KeepScreenshot(ScreenshotTests.Jpeg());
+            Assert.That(SaveFiles(client), Has.Length.EqualTo(1));
+            client.DiscardFeedback();
+            Assert.That(SaveFiles(client), Is.Empty, "gone from disk");
+
+            var making = new TaskCompletionSource<HintDotSave>();
+            CancellationToken stop = default;
+            client.SetFeedbackSaveProviderAsync(token =>
+            {
+                stop = token;
+                token.Register(() => throw new InvalidOperationException("the game's own fault"));
+                return making.Task;
+            });
+            Capture(client);
+            Assert.That(stop.IsCancellationRequested, Is.False);
+            client.DiscardFeedback();
+            Assert.That(stop.IsCancellationRequested, Is.True);
+            making.SetResult(HintDotSave.FromBytes("late.sav", Bytes("late")));
+            Assert.That(SaveFiles(client), Is.Empty, "a save finished after all is not written");
+
+            client.SendFeedback("Later", attachScreenshot: true, attachSave: true);
             client.Tick();
             transport.Answer(new HttpResult(202));
             client.Tick();
-            Assert.That(Gunzip(Saves().Single().Body), Is.EqualTo(Bytes("second")));
+            Assert.That(transport.Files, Is.Empty);
+        }
+
+        /* Scenario P34: a message already sent keeps its files, the save still being made too. */
+        [Test]
+        public void ADiscardAfterTheSendTakesNothingFromTheMessage()
+        {
+            HintDotClient client = Collecting();
+            var making = new TaskCompletionSource<HintDotSave>();
+            client.SetFeedbackSaveProviderAsync(_ => making.Task);
+            Capture(client);
+            SendAndStore(client);
+            client.DiscardFeedback();
+            making.SetResult(HintDotSave.FromBytes("world.sav", Bytes("x")));
+            client.Tick();
+            Assert.That(Saves(), Has.Count.EqualTo(1));
+        }
+
+        /* Scenario P34: a "no" while the game makes the save: it is told to stop, and nothing is written after. */
+        [Test]
+        public void ANoWhileTheSaveIsMadeLeavesNothing()
+        {
+            HintDotClient client = Collecting();
+            var making = new TaskCompletionSource<HintDotSave>();
+            CancellationToken stop = default;
+            client.SetFeedbackSaveProviderAsync(token =>
+            {
+                stop = token;
+                return making.Task;
+            });
+            Capture(client);
+            client.SetConsent(false);
+            Assert.That(stop.IsCancellationRequested, Is.True);
+            making.SetResult(HintDotSave.FromBytes("world.sav", Bytes("x")));
+            Assert.That(SaveFiles(client), Is.Empty);
         }
 
         /* Scenario P15 for a save: with consent it waits on disk with its name and time, and goes at the next launch. */

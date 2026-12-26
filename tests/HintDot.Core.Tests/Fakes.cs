@@ -76,6 +76,9 @@ namespace HintDotSdk.Core.Tests
             done(Results.Count > 0 ? Results.Dequeue() : new HttpResult(202));
         }
 
+        /* Whether a batch waits for Answer. */
+        public bool Waiting => waiting != null;
+
         public void Answer(HttpResult result)
         {
             Action<HttpResult> done = waiting;
@@ -202,7 +205,7 @@ namespace HintDotSdk.Core.Tests
             HintDotReportLevel level = HintDotReportLevel.Warnings, FakeTransport quitTransport = null,
             Func<string, EventQueue> makeQueue = null, Func<bool> isUnmetered = null, bool savesOnWifiOnly = true,
             bool collectMemory = true, bool collectStartup = true, int processId = 0,
-            Func<IReadOnlyList<ProcessExit>> recentExits = null)
+            Func<IReadOnlyList<ProcessExit>> recentExits = null, int feedbackFilesOnDiskMb = 200)
         {
             return new HintDotClient(
                 new HintDotConfig
@@ -222,6 +225,7 @@ namespace HintDotSdk.Core.Tests
                     CollectMemory = collectMemory,
                     CollectStartup = collectStartup,
                     SaveFilesOnWifiOnly = savesOnWifiOnly,
+                    MaxFeedbackFilesMb = feedbackFilesOnDiskMb,
                 },
                 new HintDotHost
                 {

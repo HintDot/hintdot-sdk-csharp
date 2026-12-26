@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using HintDotSdk.Core;
 using NUnit.Framework;
 
@@ -32,15 +33,16 @@ namespace HintDotSdk.Core.Tests
             temp.Dispose();
         }
 
-        private HintDotClient Client()
+        private HintDotClient Client(int diskMb = 200)
         {
-            return TestClients.Create(temp, clock, log, transport, HintDotMode.Full, isOnline: () => online);
+            return TestClients.Create(temp, clock, log, transport, HintDotMode.Full, isOnline: () => online,
+                feedbackFilesOnDiskMb: diskMb);
         }
 
         /* A started client with consent whose first batch is sent and answered. */
-        private HintDotClient Collecting()
+        private HintDotClient Collecting(int diskMb = 200)
         {
-            HintDotClient client = Client();
+            HintDotClient client = Client(diskMb);
             client.Start();
             client.SetConsent(true);
             client.Tick();
@@ -287,21 +289,99 @@ namespace HintDotSdk.Core.Tests
             Assert.That(transport.Uploads, Has.Count.EqualTo(1));
         }
 
-        /* Scenario P15: at most three wait. */
+        private const int Mb = 1024 * 1024;
+
+        /* Sends `count` messages offline, each with a picture of `size` bytes marked 1, 2, 3... */
+        private void SendPictures(HintDotClient client, int count, int size)
+        {
+            for (byte i = 1; i <= count; i++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(20));
+                client.KeepScreenshot(Jpeg(size: size, mark: i));
+                client.SendFeedback("message " + i, attachScreenshot: true);
+            }
+        }
+
+        /* The marks of the pictures uploaded once the device is online again, in their order. */
+        private List<byte> UploadedMarks(HintDotClient client)
+        {
+            online = true;
+            for (int i = 0; i < 30; i++)
+            {
+                client.Tick();
+                while (transport.Waiting)
+                {
+                    transport.Answer(new HttpResult(202));
+                }
+            }
+
+            return transport.Uploads.Select(u => u.Jpeg[6]).ToList();
+        }
+
+        /* Scenario P15: no number of files is too many. */
         [Test]
-        public void AtMostThreePicturesWaitTheOldestDropped()
+        public void EveryPictureWaitsWhileTheirSizeFits()
         {
             HintDotClient client = Collecting();
             online = false;
-            for (byte i = 1; i <= 4; i++)
-            {
-                clock.Advance(TimeSpan.FromSeconds(20));
-                client.KeepScreenshot(Jpeg(mark: i));
-                client.SendFeedback("message " + i, attachScreenshot: true);
-            }
+            SendPictures(client, 10, 1000);
 
-            Assert.That(Files(client), Has.Length.EqualTo(AttachmentUploads.MaxScreenshots));
-            Assert.That(log.Warnings, Has.Some.Contains("the oldest was dropped"));
+            Assert.That(Files(client), Has.Length.EqualTo(10));
+            Assert.That(log.Warnings, Is.Empty);
+        }
+
+        /* Scenario P30: past the size on disk the oldest file goes, its text does not. */
+        [Test]
+        public void PastTheSizeOnDiskTheOldestFileGoesAndItsTextStays()
+        {
+            HintDotClient client = Collecting(diskMb: 1);
+            online = false;
+            SendPictures(client, 3, Mb * 2 / 5);
+
+            Assert.That(Files(client), Has.Length.EqualTo(2));
+            Assert.That(log.Warnings.Single(), Does.Contain("more than 1 MB"));
+            Assert.That(UploadedMarks(client), Is.EqualTo(new byte[] { 2, 3 }));
+            Assert.That(transport.Requests.Sum(r => Regex.Matches(r.Body, "\"text\":\"message ").Count), Is.EqualTo(3));
+        }
+
+        /* Scenario P30: the newest message's file is kept whatever its size, or it could never be sent. */
+        [Test]
+        public void TheNewestMessagesFileIsKeptWhateverItsSize()
+        {
+            HintDotClient client = Collecting(diskMb: 1);
+            online = false;
+            SendPictures(client, 2, Mb * 3);
+
+            Assert.That(Files(client), Has.Length.EqualTo(1));
+            Assert.That(UploadedMarks(client), Is.EqualTo(new byte[] { 2 }));
+        }
+
+        /* Scenario P30: the files an earlier launch left count too, the oldest first. */
+        [Test]
+        public void FilesOfAnEarlierLaunchCountToo()
+        {
+            HintDotClient client = Collecting();
+            online = false;
+            SendPictures(client, 3, Mb * 2 / 5);
+            client.Quit();
+
+            HintDotClient next = Client(diskMb: 1);
+            next.Start();
+            Assert.That(Files(next), Has.Length.EqualTo(2));
+            Assert.That(UploadedMarks(next), Is.EqualTo(new byte[] { 2, 3 }));
+        }
+
+        /* Scenario P30: without consent the files are in memory, at most 25 MB of them, whatever the size on disk is. */
+        [Test]
+        public void WithoutConsentTheFilesInMemoryTakeAtMostTwentyFiveMegabytes()
+        {
+            HintDotClient client = WithoutConsent(FeedbackTests.NoConsent.BeforeTheAnswer);
+            online = false;
+            SendPictures(client, 3, Mb * 10);
+
+            Assert.That(log.Warnings.Single(), Does.Contain("more than 25 MB"));
+            Assert.That(UploadedMarks(client), Is.EqualTo(new byte[] { 2, 3 }));
+            Assert.That(Files(client), Is.Empty);
         }
 
         /* Scenario P15: a "no" or an opt-out deletes them with the queue. */
@@ -435,25 +515,33 @@ namespace HintDotSdk.Core.Tests
 
         /* Scenario P18. */
         [Test]
-        public void APictureTheServerWouldRefuseIsNotUploadedAndTheMessageGoes()
+        public void APictureThatIsNoJpegIsNotUploadedAndTheMessageGoes()
         {
             HintDotClient client = Collecting();
-            byte[][] refused =
-            {
-                new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A },
-                Jpeg(4097, 100),
-                Jpeg(size: ScreenshotRules.MaxBytes + 1),
-            };
-            foreach (byte[] picture in refused)
-            {
-                client.KeepScreenshot(picture);
-                SendAndStore(client);
-                client.Tick();
-            }
+            client.KeepScreenshot(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A });
+            SendAndStore(client);
+            client.Tick();
 
             Assert.That(transport.Uploads, Is.Empty);
-            Assert.That(log.Warnings.Count(w => w.Contains("screenshot")), Is.EqualTo(3));
-            Assert.That(transport.Requests.Count(r => r.Body.Contains(FeedbackRules.EventName)), Is.EqualTo(3));
+            Assert.That(log.Warnings.Single(), Does.Contain("not a JPEG"));
+        }
+
+        /* Scenario P18: how large a picture may be is the server's to say, and its reason reaches the developer. */
+        [Test]
+        public void TheServerDecidesHowLargeAPictureMayBe()
+        {
+            HintDotClient client = Collecting();
+            client.KeepScreenshot(Jpeg(9000, 100, 12 * Mb));
+            transport.UploadResults.Enqueue(new HttpResult(413, null,
+                "{\"success\":false,\"message\":\"This file is at most 10 MB.\",\"code\":null}"));
+            SendAndStore(client);
+            client.Tick();
+
+            Assert.That(transport.Uploads, Has.Count.EqualTo(1));
+            Assert.That(log.Warnings.Single(), Does.Contain("HTTP 413").And.Contain("This file is at most 10 MB."));
+            clock.Advance(SendPolicy.MaxBackoff);
+            client.Tick();
+            Assert.That(transport.Uploads, Has.Count.EqualTo(1), "not tried again");
         }
 
         /* Scenario P18: the size comes from the frame header, past the segments before it. */

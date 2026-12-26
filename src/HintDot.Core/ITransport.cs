@@ -43,7 +43,7 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// The answer's body as text, or <c>null</c> when there was none or the transport did not
-        /// read it. Only the events the server refused are read from it.
+        /// read it. The events the server refused are read from it, and why it refused a feedback file.
         /// </summary>
         public readonly string Body;
 

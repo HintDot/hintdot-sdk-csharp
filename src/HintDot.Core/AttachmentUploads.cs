@@ -12,18 +12,21 @@ namespace HintDotSdk.Core
      * has. A message dropped or refused takes its files with it. With consent a file waits on disk, so a game closed or
      * offline sends it at the next launch: a screenshot as {screenshots}/{event id}.jpg, a save as
      * {saves}/{event id}.save.gz beside its name and time in {event id}.save.json, each renamed with .ready once its
-     * message is stored. Without consent a file lives in memory only and is lost on quit. At most MaxScreenshots and
-     * MaxSaves wait: a further one drops the oldest of its kind. A save may still be compressing when its message is
+     * message is stored. Without consent a file lives in memory only and is lost on quit. Any number may wait: what is
+     * bounded is their size, maxOnDisk on disk and MaxInMemory in memory. Past it the oldest go, never the newest
+     * message's. How large one file may be is the server's to say. A save may still be compressing when its message is
      * sent: it waits for that, and while the connection is metered when the Wi-Fi rule is on. Thread-safe: Stored and
      * Dropped come on the thread a batch's answer came on.
      */
     internal sealed class AttachmentUploads
     {
-        /* The most screenshots that wait. */
-        public const int MaxScreenshots = 3;
+        /*
+         * The most bytes that wait in memory, without consent or when the disk failed: more could get a game on a phone
+         * closed for lack of memory. Fixed, unlike the size on disk.
+         */
+        public const long MaxInMemory = 25 * Megabyte;
 
-        /* The most saves that wait: each may be 50 MB. */
-        public const int MaxSaves = 1;
+        public const long Megabyte = 1024 * 1024;
 
         private const string Partial = ".part";
 
@@ -52,6 +55,9 @@ namespace HintDotSdk.Core
             /* The file on disk, null for one in memory or a save still compressing. */
             public string Path;
 
+            /* Its bytes, 0 for a save still compressing. */
+            public long Size;
+
             /* A save's capture while it compresses; null once its file was taken over, and for a screenshot. */
             public SaveCapture Capture;
 
@@ -74,6 +80,7 @@ namespace HintDotSdk.Core
         private readonly ILog log;
         private readonly Random random;
         private readonly Action<string> info;
+        private readonly long maxOnDisk;
         private readonly object gate = new object();
         private readonly List<Pending> pending = new List<Pending>();
 
@@ -82,10 +89,13 @@ namespace HintDotSdk.Core
         private readonly Lane saveLane = new Lane();
         private bool stopped;
 
-        /* mayUploadSave: false while a save must wait for an unmetered connection. */
+        /*
+         * mayUploadSave: false while a save must wait for an unmetered connection. maxOnDisk: the most bytes that wait on
+         * disk.
+         */
         public AttachmentUploads(string screenshotFolder, string saveFolder, string endpoint, string apiKey,
             ITransport transport, IClock clock, Func<bool> isOnline, Func<bool> mayUploadSave, ILog log, Random random,
-            Action<string> info)
+            Action<string> info, long maxOnDisk)
         {
             this.screenshotFolder = screenshotFolder;
             this.saveFolder = saveFolder;
@@ -98,6 +108,7 @@ namespace HintDotSdk.Core
             this.log = log;
             this.random = random;
             this.info = info;
+            this.maxOnDisk = maxOnDisk;
         }
 
         /* How many files wait, in memory and on disk. */
@@ -134,8 +145,11 @@ namespace HintDotSdk.Core
             {
                 LoadKind(Kind.Screenshot);
                 LoadKind(Kind.Save);
-                Trim(Kind.Screenshot);
-                Trim(Kind.Save);
+                /* Event ids are UUIDv7: by id is by time, across the two kinds. */
+                List<Pending> byTime = pending.OrderBy(p => p.EventId, StringComparer.Ordinal).ToList();
+                pending.Clear();
+                pending.AddRange(byTime);
+                Trim();
             }
         }
 
@@ -164,13 +178,13 @@ namespace HintDotSdk.Core
 
                 string waiting = Suffix(kind, false);
                 string ready = Suffix(kind, true);
-                /* Event ids are UUIDv7: by name is by time. */
-                foreach (string path in Directory.GetFiles(folder, "*" + waiting).OrderBy(p => p, StringComparer.Ordinal))
+                foreach (string path in Directory.GetFiles(folder, "*" + waiting))
                 {
                     string name = System.IO.Path.GetFileName(path);
                     bool isReady = name.EndsWith(ready, StringComparison.Ordinal);
                     string id = name.Substring(0, name.Length - (isReady ? ready : waiting).Length);
                     var item = new Pending { EventId = id, Kind = kind, Path = path, Ready = isReady };
+                    item.Size = new FileInfo(path).Length;
                     if (kind == Kind.Save && !ReadMeta(item))
                     {
                         File.Delete(path);
@@ -194,8 +208,7 @@ namespace HintDotSdk.Core
         {
             lock (gate)
             {
-                MakeRoom(Kind.Screenshot);
-                var item = new Pending { EventId = eventId, Kind = Kind.Screenshot, Bytes = jpeg };
+                var item = new Pending { EventId = eventId, Kind = Kind.Screenshot, Bytes = jpeg, Size = jpeg.Length };
                 if (onDisk)
                 {
                     string path = System.IO.Path.Combine(screenshotFolder, eventId + Suffix(Kind.Screenshot, false));
@@ -215,6 +228,7 @@ namespace HintDotSdk.Core
                 }
 
                 pending.Add(item);
+                Trim();
             }
         }
 
@@ -226,10 +240,10 @@ namespace HintDotSdk.Core
         {
             lock (gate)
             {
-                MakeRoom(Kind.Save);
-                var item = new Pending { EventId = eventId, Kind = Kind.Save, Capture = capture, Name = capture.Name };
+                var item = new Pending { EventId = eventId, Kind = Kind.Save, Capture = capture };
                 pending.Add(item);
                 TakeOver(item);
+                Trim();
             }
         }
 
@@ -269,7 +283,7 @@ namespace HintDotSdk.Core
                         }
                         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
                         {
-                            /* Still ready in this run. A next launch that finds it waiting drops it with the oldest. */
+                            /* Still ready in this run. A next launch finds it waiting and drops it once it is the oldest. */
                         }
                     }
                 }
@@ -348,6 +362,8 @@ namespace HintDotSdk.Core
                     {
                         TakeOver(p);
                     }
+
+                    Trim();
 
                     if (!mayUploadSave())
                     {
@@ -441,15 +457,37 @@ namespace HintDotSdk.Core
                     }
 
                     lane.BackoffUntil = clock.UtcNow + delay;
-                    info("Sending a feedback " + noun + " failed ("
-                         + (status == 0 ? "no answer" : "HTTP " + status) + "): next try in "
+                    info("Sending a feedback " + noun + " failed: " + SendPolicy.Failure(status, endpoint) + ". Next try in "
                          + Math.Ceiling(delay.TotalSeconds).ToString(CultureInfo.InvariantCulture) + " s.");
                     return;
                 }
 
-                log.Warn("The server refused a feedback " + noun + " with HTTP " + status + "; it was dropped.");
+                log.Warn("The server refused a feedback " + noun + " with HTTP " + status + "; it was dropped."
+                         + Reason(result.Body));
                 lane.Failures = 0;
                 Forget(item);
+            }
+        }
+
+        /* The server's own words from its answer, such as how large a file may be. Empty when it gave none. */
+        private static string Reason(string body)
+        {
+            if (string.IsNullOrEmpty(body))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return JsonReader.Parse(body) is Dictionary<string, object> answer
+                       && answer.TryGetValue("message", out object message) && message is string text && text.Length > 0
+                    ? " " + text
+                    : string.Empty;
+            }
+            catch (FormatException)
+            {
+                /* Not the server's JSON: a proxy's page. */
+                return string.Empty;
             }
         }
 
@@ -478,7 +516,9 @@ namespace HintDotSdk.Core
                 return;
             }
 
+            item.Name = capture.Name;
             item.SavedAtUtc = capture.SavedAtUtc;
+            item.Size = capture.Size;
             if (capture.GzipPath == null)
             {
                 item.Bytes = capture.Gzip;
@@ -542,24 +582,33 @@ namespace HintDotSdk.Core
             }
         }
 
-        /* Drops the oldest of a kind when a new one would pass its most. Under the lock. */
-        private void MakeRoom(Kind kind)
+        /* Drops the oldest files past the size on disk and the size in memory. Under the lock. */
+        private void Trim()
         {
-            int most = kind == Kind.Screenshot ? MaxScreenshots : MaxSaves;
-            if (pending.Count(p => p.Kind == kind) >= most)
-            {
-                log.Warn("More than " + most + " feedback " + Noun(kind) + (most == 1 ? "" : "s")
-                         + " wait to be sent: the oldest was dropped.");
-                Forget(pending.First(p => p.Kind == kind));
-            }
+            Trim(p => p.Path != null, maxOnDisk, "on disk");
+            Trim(p => p.Bytes != null, MaxInMemory, "in memory");
         }
 
-        private void Trim(Kind kind)
+        /*
+         * The newest message's files stay whatever their size: dropped here, they could never be sent. Of one older
+         * message the save goes before the picture, which is the smaller and says more by itself.
+         */
+        private void Trim(Func<Pending, bool> there, long most, string where)
         {
-            int most = kind == Kind.Screenshot ? MaxScreenshots : MaxSaves;
-            while (pending.Count(p => p.Kind == kind) > most)
+            while (pending.Where(there).Sum(p => p.Size) > most)
             {
-                Forget(pending.First(p => p.Kind == kind));
+                string newest = pending[pending.Count - 1].EventId;
+                Pending oldest = pending.FirstOrDefault(p => there(p) && p.EventId != newest);
+                if (oldest == null)
+                {
+                    return;
+                }
+
+                Pending dropped = pending.FirstOrDefault(p => there(p) && p.EventId == oldest.EventId && p.Kind == Kind.Save)
+                                  ?? oldest;
+                log.Warn("The feedback files waiting " + where + " take more than " + most / Megabyte + " MB: the oldest "
+                         + Noun(dropped.Kind) + " was dropped, its message is still sent.");
+                Forget(dropped);
             }
         }
 

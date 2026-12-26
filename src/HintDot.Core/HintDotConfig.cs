@@ -127,10 +127,18 @@ namespace HintDotSdk.Core
 
         /// <summary>
         /// Whether a feedback message's save file waits for an unmetered connection (Wi-Fi, Ethernet) before it is
-        /// uploaded, so a player's mobile data is not spent on up to 50 MB. On by default. The message and its
+        /// uploaded, so a player's mobile data is not spent on a large file. On by default. The message and its
         /// screenshot never wait. See <see cref="HintDotHost.IsUnmetered"/>.
         /// </summary>
         public bool SaveFilesOnWifiOnly = true;
+
+        /// <summary>
+        /// The most space, in megabytes, that the pictures and saves of feedback messages take on the player's disk while
+        /// they wait to be sent. Default 200. Past it the oldest file is dropped with a warning, and its message still
+        /// goes. The files of the newest message are kept whatever their size. Without consent files wait in memory
+        /// instead, at most 25 MB of them. How large one file may be is the server's to say.
+        /// </summary>
+        public int MaxFeedbackFilesMb = 200;
 
         /// <summary>
         /// How long <see cref="HintDotClient.Quit"/> may wait in all for the answers to what it sends through

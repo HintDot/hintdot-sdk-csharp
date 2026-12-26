@@ -1,20 +1,13 @@
 namespace HintDotSdk.Core
 {
     /// <summary>
-    /// The server's rules for a message's screenshot, checked on the device so a picture the server would refuse is
-    /// never uploaded and the developer sees why in the log. Pure and thread-safe.
+    /// What a message's screenshot must be: a JPEG. How large it may be is the server's to say, so its limit can change
+    /// without a new version of the game. Pure and thread-safe.
     /// </summary>
     public static class ScreenshotRules
     {
-        /// <summary>The largest picture the server takes, in bytes.</summary>
-        public const int MaxBytes = 1024 * 1024;
-
-        /// <summary>The longest side the server takes, in pixels.</summary>
-        public const int MaxSide = 4096;
-
         /// <summary>
-        /// Why the server would refuse <paramref name="jpeg"/>, or <c>null</c> when it would take it: not a JPEG, over
-        /// <see cref="MaxBytes"/>, or a side over <see cref="MaxSide"/>. Reads only the header.
+        /// Why <paramref name="jpeg"/> is not uploaded, or <c>null</c> when it is a JPEG. Reads only the header.
         /// </summary>
         public static string Problem(byte[] jpeg)
         {
@@ -23,22 +16,7 @@ namespace HintDotSdk.Core
                 return "A feedback screenshot is not a JPEG: it is not sent.";
             }
 
-            if (jpeg.Length > MaxBytes)
-            {
-                return "A feedback screenshot is larger than " + MaxBytes / 1024 + " KB: it is not sent.";
-            }
-
-            if (!TrySize(jpeg, out int width, out int height))
-            {
-                return "A feedback screenshot is not a JPEG: it is not sent.";
-            }
-
-            if (width > MaxSide || height > MaxSide)
-            {
-                return "A feedback screenshot is larger than " + MaxSide + " pixels on a side: it is not sent.";
-            }
-
-            return null;
+            return TrySize(jpeg, out _, out _) ? null : "A feedback screenshot is not a JPEG: it is not sent.";
         }
 
         /// <summary>

@@ -5,6 +5,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace HintDotSdk.Core
 {
@@ -121,6 +122,9 @@ namespace HintDotSdk.Core
         /* The game's save provider (SetFeedbackSaveProvider), null when none. */
         private Func<HintDotSave> saveProvider;
 
+        /* The one that needs time (SetFeedbackSaveProviderAsync), null when none. At most one of the two is set. */
+        private Func<CancellationToken, Task<HintDotSave>> asyncSaveProvider;
+
         /* The save CaptureFeedbackSave took for the next message, null when none. */
         private SaveCapture keptSave;
         private readonly SessionTracker tracker = new SessionTracker();
@@ -198,7 +202,8 @@ namespace HintDotSdk.Core
             Func<bool> isUnmetered = host.IsUnmetered ?? (() => true);
             attachments = new AttachmentUploads(Path.Combine(Directory, "screenshots"), SaveFolder, config.Endpoint,
                 config.ApiKey, host.Transport, host.Clock, host.IsOnline,
-                () => !config.SaveFilesOnWifiOnly || isUnmetered(), log, host.Random, Info);
+                () => !config.SaveFilesOnWifiOnly || isUnmetered(), log, host.Random, Info,
+                config.MaxFeedbackFilesMb * AttachmentUploads.Megabyte);
             dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
                 new DispatcherSettings
                 {
@@ -811,7 +816,7 @@ namespace HintDotSdk.Core
                         Log = string.IsNullOrEmpty(attached) ? null : attached,
                         Text = sent,
                     }.ToJson());
-                    Info("Holding a feedback message sent without consent.");
+                    Info("A feedback message is waiting to be sent (in memory only: the player gave no consent).");
                 }
 
                 if (screenshot != null)
@@ -834,8 +839,7 @@ namespace HintDotSdk.Core
         /// the next <see cref="SendFeedback"/> with <c>attachScreenshot</c>. A new picture replaces the kept one, and
         /// <c>null</c> drops it (a capture that failed). Kept in memory only until that call. Thread-safe.
         /// </summary>
-        /// <param name="jpeg">a JPEG of at most <see cref="ScreenshotRules.MaxBytes"/> bytes and
-        /// <see cref="ScreenshotRules.MaxSide"/> pixels on a side, or <c>null</c>. Not copied: do not change it after</param>
+        /// <param name="jpeg">a JPEG, or <c>null</c>. Not copied: do not change it after</param>
         public void KeepScreenshot(byte[] jpeg)
         {
             lock (gate)
@@ -855,6 +859,40 @@ namespace HintDotSdk.Core
             lock (gate)
             {
                 saveProvider = provider;
+                asyncSaveProvider = null;
+            }
+        }
+
+        /// <summary>
+        /// As <see cref="SetFeedbackSaveProvider"/>, for a game that needs time to make its save: the provider starts
+        /// it and returns at once, and its task ends with the save, or with <c>null</c> when there is none. The message
+        /// never waits for it. When the player sends first, the save follows its message as soon as it is there. A game
+        /// that quits before that loses the save, not the message. Replaces the other kind of provider, and <c>null</c>
+        /// removes it. Thread-safe.
+        /// </summary>
+        /// <param name="provider">called on the thread of <see cref="CaptureFeedbackSave"/>. Its token is cancelled when
+        /// nobody needs the save any more (<see cref="DiscardFeedback"/>, a message sent without it, a new capture, a
+        /// "no"): the game may then stop and end the task as cancelled. Its task may end on any thread</param>
+        public void SetFeedbackSaveProviderAsync(Func<CancellationToken, Task<HintDotSave>> provider)
+        {
+            lock (gate)
+            {
+                asyncSaveProvider = provider;
+                saveProvider = null;
+            }
+        }
+
+        /// <summary>
+        /// Drops the picture and the save kept for the next <see cref="SendFeedback"/>, from disk too: the player closed
+        /// the form without sending. A save the game is still making is told to stop. A message already sent keeps its
+        /// files. Thread-safe.
+        /// </summary>
+        public void DiscardFeedback()
+        {
+            lock (gate)
+            {
+                keptScreenshot = null;
+                DropKeptSave();
             }
         }
 
@@ -867,15 +905,16 @@ namespace HintDotSdk.Core
         /// </summary>
         /// <remarks>
         /// Never throws. No provider, a provider that throws or returns a save with neither bytes nor a file, a file
-        /// that cannot be read, or a save over 50 MB after compression ends with -1 and a warning. A provider that
-        /// returns <c>null</c> ends with -1 and no warning.
+        /// that cannot be read or compressed ends with -1 and a warning. A provider that returns <c>null</c> ends with -1
+        /// and no warning. A save larger than the server takes is refused at its upload, with a warning.
         /// </remarks>
         /// <param name="done">called once with the save's size in bytes after compression, or -1 when there is none.
         /// Called on the worker thread, or on this one when the capture ends at once; may be <c>null</c></param>
         public void CaptureFeedbackSave(Action<long> done)
         {
             SaveCapture capture;
-            HintDotSave save;
+            HintDotSave save = null;
+            Task<HintDotSave> making = null;
             bool onDisk;
             DateTime now;
             lock (gate)
@@ -887,60 +926,121 @@ namespace HintDotSdk.Core
                 }
 
                 DropKeptSave();
-                if (saveProvider == null)
+                if (saveProvider == null && asyncSaveProvider == null)
                 {
                     log.Warn("No feedback save provider is set (SetFeedbackSaveProvider): no save was captured.");
                     Report(done, -1);
                     return;
                 }
 
+                now = host.Clock.UtcNow;
+                capture = new SaveCapture(UuidV7.New(now), null);
                 try
                 {
-                    save = saveProvider();
+                    if (asyncSaveProvider != null)
+                    {
+                        making = asyncSaveProvider(capture.Unwanted);
+                    }
+                    else
+                    {
+                        save = saveProvider();
+                    }
                 }
                 catch (Exception e)
                 {
-                    log.Warn("The feedback save provider failed: no save was captured (" + e.Message + ").");
+                    WarnProviderFailed(e);
                     Report(done, -1);
                     return;
                 }
 
-                if (save == null)
+                if (making == null && !IsUsable(save))
                 {
                     Report(done, -1);
                     return;
                 }
 
-                if (save.Bytes == null && string.IsNullOrEmpty(save.Path))
-                {
-                    log.Warn("The feedback save provider returned a save with neither bytes nor a file: no save was "
-                             + "captured.");
-                    Report(done, -1);
-                    return;
-                }
-
-                now = host.Clock.UtcNow;
-                if (save.Bytes != null)
-                {
-                    /* Copied here, so the game may change its buffer once this returns. */
-                    save = HintDotSave.FromBytes(save.Name, (byte[])save.Bytes.Clone(), save.SavedAtUtc);
-                }
-
-                string name = SaveCapture.CleanName(save.Name, save.Path);
-                capture = new SaveCapture(UuidV7.New(now), name);
                 keptSave = capture;
                 onDisk = Collecting;
             }
 
+            if (making == null)
+            {
+                Compress(capture, save, onDisk, now, done);
+            }
+            else if (making.IsCompleted)
+            {
+                Made(capture, making, onDisk, done);
+            }
+            else
+            {
+                /* On the thread the game ends its task on: a browser has no other. */
+                making.ContinueWith(task => Made(capture, task, onDisk, done), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+
+        /* The game's task ended: its save is compressed, anything else ends the capture. */
+        private void Made(SaveCapture capture, Task<HintDotSave> task, bool onDisk, Action<long> done)
+        {
+            HintDotSave save = null;
+            if (task.IsFaulted)
+            {
+                WarnProviderFailed(task.Exception.GetBaseException());
+            }
+            else if (!task.IsCanceled)
+            {
+                save = task.Result;
+            }
+
+            if (!IsUsable(save))
+            {
+                capture.Fail();
+                Report(done, -1);
+                return;
+            }
+
+            Compress(capture, save, onDisk, host.Clock.UtcNow, done);
+        }
+
+        private void Compress(SaveCapture capture, HintDotSave save, bool onDisk, DateTime now, Action<long> done)
+        {
+            if (save.Bytes != null)
+            {
+                /* Copied here, so the game may change its buffer once this returns. */
+                save = HintDotSave.FromBytes(save.Name, (byte[])save.Bytes.Clone(), save.SavedAtUtc);
+            }
+
+            capture.Name = SaveCapture.CleanName(save.Name, save.Path);
             if (host.BackgroundWrites)
             {
-                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
-                    Report(done, capture.Compress(save, SaveFolder, onDisk, now, log)));
+                ThreadPool.QueueUserWorkItem(_ => Report(done, capture.Compress(save, SaveFolder, onDisk, now, log)));
             }
             else
             {
                 Report(done, capture.Compress(save, SaveFolder, onDisk, now, log));
             }
+        }
+
+        private void WarnProviderFailed(Exception e)
+        {
+            log.Warn("The feedback save provider failed: no save was captured (" + e.Message + ").");
+        }
+
+        /* Whether the provider gave a save. None now (null) is no problem, one without content is. */
+        private bool IsUsable(HintDotSave save)
+        {
+            if (save == null)
+            {
+                return false;
+            }
+
+            if (save.Bytes != null || !string.IsNullOrEmpty(save.Path))
+            {
+                return true;
+            }
+
+            log.Warn("The feedback save provider returned a save with neither bytes nor a file: no save was captured.");
+            return false;
         }
 
         /* The folder of saves: captures being compressed and saves waiting for their upload. */

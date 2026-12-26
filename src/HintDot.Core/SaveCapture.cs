@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Threading;
 
 namespace HintDotSdk.Core
 {
@@ -13,9 +14,6 @@ namespace HintDotSdk.Core
      */
     internal sealed class SaveCapture
     {
-        /* The largest save the server takes, after compression. */
-        public const long MaxBytes = 50L * 1024 * 1024;
-
         /* As the server's file_name column. */
         public const int MaxNameLength = 100;
 
@@ -29,6 +27,7 @@ namespace HintDotSdk.Core
         private readonly object gate = new object();
         private Stage stage = Stage.Compressing;
         private bool released;
+        private readonly CancellationTokenSource unwanted = new CancellationTokenSource();
 
         public SaveCapture(string id, string name)
         {
@@ -39,7 +38,11 @@ namespace HintDotSdk.Core
         /* A UUIDv7, which names its files. */
         public string Id { get; }
 
-        public string Name { get; }
+        /* Known before the compression, null while the game still makes the save. */
+        public string Name { get; set; }
+
+        /* Cancelled when the capture is released before it is ready: nobody needs the save any more. */
+        public CancellationToken Unwanted => unwanted.Token;
 
         /* Set by the worker before it completes the capture. */
         public DateTime SavedAtUtc { get; private set; }
@@ -66,13 +69,23 @@ namespace HintDotSdk.Core
         /*
          * Copies and compresses the save. Never throws: a failure marks the capture Failed with a warning. Returns the
          * size after compression, or -1. A capture released meanwhile deletes its file and returns -1. A file is read
-         * as a stream, so it is never held whole in memory, and the compression stops once its output passes
-         * MaxBytes. A file whose length or modification time changed while it was read is not kept. open replaces
+         * as a stream, so it is never held whole in memory before its compression. How large a save may be is the
+         * server's to say. A file whose length or modification time changed while it was read is not kept. open replaces
          * OpenSource in tests.
          */
         public long Compress(HintDotSave save, string folder, bool onDisk, DateTime now, ILog log,
             Func<string, Stream> open = null)
         {
+            lock (gate)
+            {
+                if (released)
+                {
+                    /* Given up while the game made it: nothing is written. */
+                    stage = Stage.Failed;
+                    return -1;
+                }
+            }
+
             Func<string, Stream> opener = open ?? OpenSource;
             string raw = null;
             string gz = null;
@@ -155,19 +168,14 @@ namespace HintDotSdk.Core
                     return size;
                 }
             }
-            catch (CappedStream.LimitException)
-            {
-                log.Warn("A feedback save file is larger than " + MaxBytes / (1024 * 1024)
-                         + " MB after compression: it is not sent.");
-                return Abandon(raw, gz, log);
-            }
             catch (ChangedException)
             {
                 log.Warn("The feedback save file changed while it was read: it is not sent.");
                 return Abandon(raw, gz, log);
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException
-                                      || e is NotSupportedException || e is ArgumentException)
+                                      || e is NotSupportedException || e is ArgumentException
+                                      || e is OutOfMemoryException)
             {
                 log.Warn("A feedback save file could not be read or compressed: it is not sent (" + e.Message + ").");
                 return Abandon(raw, gz, log);
@@ -180,10 +188,9 @@ namespace HintDotSdk.Core
             return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920);
         }
 
-        /* Compresses input into output, throwing CappedStream.LimitException once the gzip passes MaxBytes. */
         private static void Compress(Stream input, Stream output)
         {
-            using (var zip = new GZipStream(new CappedStream(output, MaxBytes), CompressionLevel.Optimal))
+            using (var zip = new GZipStream(output, CompressionLevel.Optimal, true))
             {
                 input.CopyTo(zip);
             }
@@ -216,19 +223,31 @@ namespace HintDotSdk.Core
         {
         }
 
-        /* Nobody keeps it any more: its file goes now, or when its compression ends. */
+        /* Nobody keeps it any more: its file goes now, or when its compression ends. A game still making it is told. */
         public void Release(ILog log)
         {
+            bool ready;
             lock (gate)
             {
                 released = true;
-                if (stage != Stage.Ready)
-                {
-                    return;
-                }
+                ready = stage == Stage.Ready;
             }
 
-            Delete(GzipPath, log);
+            if (ready)
+            {
+                Delete(GzipPath, log);
+                return;
+            }
+
+            try
+            {
+                unwanted.Cancel();
+            }
+            catch (AggregateException e)
+            {
+                /* What the game registered on the token threw. */
+                log.Warn("The feedback save provider failed to stop: " + e.GetBaseException().Message);
+            }
         }
 
         /*
@@ -259,7 +278,8 @@ namespace HintDotSdk.Core
             return text.Substring(0, end);
         }
 
-        private long Fail()
+        /* There will be no save. Returns -1. */
+        public long Fail()
         {
             lock (gate)
             {

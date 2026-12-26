@@ -529,8 +529,8 @@ namespace HintDotSdk.Core
                     case SendAction.Retry:
                         failures++;
                         backoffUntil = now + decision.Delay;
-                        Info("Sending " + file.Lines.Count + " event(s) failed ("
-                             + (result.Status == 0 ? "no answer" : "HTTP " + result.Status) + "): next try in "
+                        Info("Sending " + file.Lines.Count + " event(s) failed: "
+                             + SendPolicy.Failure(result.Status, settings.Url) + ". Next try in "
                              + Seconds(decision.Delay) + ".");
                         return told;
                 }

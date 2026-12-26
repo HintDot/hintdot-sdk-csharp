@@ -52,6 +52,22 @@ namespace HintDotSdk.Core
         /// <summary>The longest wait between attempts.</summary>
         public static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(15);
 
+        /*
+         * Why a send failed, for the log: the HTTP status, or the server that gave no answer. The address shows the
+         * usual mistake, a forgotten port. Without the path, and without a user and password an address may hold.
+         */
+        internal static string Failure(int status, string url)
+        {
+            if (status != 0)
+            {
+                return "HTTP " + status;
+            }
+
+            return Uri.TryCreate(url, UriKind.Absolute, out Uri at)
+                ? "no answer from " + at.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
+                : "no answer from " + url;
+        }
+
         /// <summary>
         /// Decides by <paramref name="result"/>: 2xx delete. 401 stop. 413 split. 0, 408, 429 and 5xx
         /// retry. Any other status drop.

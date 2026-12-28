@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.8
 
 - **Why the system closed the game:** with `HintDotHost.ProcessId` and `RecentExits`, Android's records of ended runs,
   `session_end` of a session left open says more in `cause`: `crash`, `hang` with `anr: true` when Android closed the game as

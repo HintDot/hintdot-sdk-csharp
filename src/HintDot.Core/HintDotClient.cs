@@ -5,6 +5,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace HintDotSdk.Core
 {
@@ -17,7 +18,8 @@ namespace HintDotSdk.Core
     /// <para>
     /// Call <see cref="Start"/> once, then <see cref="Tick"/> every frame or so from the main thread,
     /// and <see cref="OnFocus"/>, <see cref="OnPause"/> and <see cref="Quit"/> as Unity reports them.
-    /// <see cref="Frame"/> once per rendered frame counts the frame rate.
+    /// <see cref="Frame"/> once per rendered frame counts the frame rate, <see cref="Memory"/> beside it the memory.
+    /// <see cref="FirstFrame"/> and <see cref="GameReady"/> time the start of the game.
     /// <see cref="Track"/>, <see cref="ReportError"/>, <see cref="SendFeedback"/> and <see cref="AddLogLine"/> may be
     /// called from any thread. Calls before
     /// <see cref="Start"/> or after <see cref="Quit"/> are ignored.
@@ -38,6 +40,12 @@ namespace HintDotSdk.Core
 
         /// <summary>How often the open session is saved for recovery after a crash.</summary>
         public static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// A memory peak this much above the last saved one, in MB, saves the session at once: the jump right before
+        /// an out-of-memory crash is not lost to <see cref="SaveInterval"/>.
+        /// </summary>
+        public const int MemorySaveStepMb = 64;
 
         /// <summary>How often queued events are sent in a release build.</summary>
         public static readonly TimeSpan SendInterval = TimeSpan.FromSeconds(30);
@@ -85,6 +93,15 @@ namespace HintDotSdk.Core
         public const string HeartbeatEvent = "heartbeat";
 
         /// <summary>
+        /// The name of the event for a freeze the game came back from: <c>duration_ms</c>, and <c>loading</c> when
+        /// <see cref="SetLoading"/> was on during it. Its time is the last tick before the freeze.
+        /// </summary>
+        public const string FreezeEvent = "freeze";
+
+        /// <summary>The most <see cref="FreezeEvent"/> events a session sends. Further freezes are not reported.</summary>
+        public const int MaxFreezesPerSession = 20;
+
+        /// <summary>
         /// The name of the event a native crash is reported with on the next launch: <c>code</c>,
         /// <c>module</c>, <c>offset</c> and, for an access violation, <c>access</c> and <c>address</c>, with
         /// the crashed run's stack and last log lines.
@@ -97,6 +114,19 @@ namespace HintDotSdk.Core
         private readonly StateStore store;
         private readonly EventQueue queue;
         private readonly Dispatcher dispatcher;
+        private readonly AttachmentUploads attachments;
+
+        /* The picture KeepScreenshot took for the next message, null when none. */
+        private byte[] keptScreenshot;
+
+        /* The game's save provider (SetFeedbackSaveProvider), null when none. */
+        private Func<HintDotSave> saveProvider;
+
+        /* The one that needs time (SetFeedbackSaveProviderAsync), null when none. At most one of the two is set. */
+        private Func<CancellationToken, Task<HintDotSave>> asyncSaveProvider;
+
+        /* The save CaptureFeedbackSave took for the next message, null when none. */
+        private SaveCapture keptSave;
         private readonly SessionTracker tracker = new SessionTracker();
         private readonly ErrorFilter errors = new ErrorFilter();
 
@@ -105,6 +135,16 @@ namespace HintDotSdk.Core
         private readonly ErrorFilter logs = new ErrorFilter();
         private readonly object gate = new object();
         private readonly FrameStats frameStats = new FrameStats();
+        private readonly MemoryStats memoryStats = new MemoryStats();
+
+        /* The memory peak in the session as last saved, in MB. */
+        private long savedPeakMb;
+
+        /*
+         * How the game started, held while the first session of the process is open. Null in every other session, and
+         * in a process whose player had not allowed collecting when it began: nothing from before a yes is kept.
+         */
+        private GameStart gameStart;
         private readonly LogTail logTail = new LogTail();
 
         /* When this run's last messages were sent, for FeedbackRules.MaxPerMinute. */
@@ -119,11 +159,18 @@ namespace HintDotSdk.Core
         private HangWatch hangs;
         private bool stallRecorded;
         private SdkState state = new SdkState();
+
+        /* The data epoch of the state last saved, -1 for none: read by the dispatcher as it builds a batch, without the gate. */
+        private long sentEpoch = -1;
         private bool started;
         private bool closed;
         private DateTime lastSave;
         private DateTime lastEmit;
         private bool loading;
+
+        /* Loading was on at some moment since the last tick: a blocking load begins and ends between two ticks. */
+        private bool loadedSinceBeat;
+        private int freezesSent;
         private string quality;
 
         /// <exception cref="ArgumentException">the key, endpoint, data folder or transport is missing</exception>
@@ -152,6 +199,11 @@ namespace HintDotSdk.Core
             store = new StateStore(Directory, log);
             string queueFolder = Path.Combine(Directory, "queue");
             queue = makeQueue != null ? makeQueue(queueFolder) : new EventQueue(queueFolder, host.Clock, log);
+            Func<bool> isUnmetered = host.IsUnmetered ?? (() => true);
+            attachments = new AttachmentUploads(Path.Combine(Directory, "screenshots"), SaveFolder, config.Endpoint,
+                config.ApiKey, host.Transport, host.Clock, host.IsOnline,
+                () => !config.SaveFilesOnWifiOnly || isUnmetered(), log, host.Random, Info,
+                config.MaxFeedbackFilesMb * AttachmentUploads.Megabyte);
             dispatcher = new Dispatcher(queue, host.Transport, host.Clock, host.IsOnline, log, host.Random,
                 new DispatcherSettings
                 {
@@ -161,6 +213,10 @@ namespace HintDotSdk.Core
                     Interval = config.Debug ? DebugSendInterval : SendInterval,
                     Verbose = config.VerboseLog,
                     DataEpoch = OnDataEpoch,
+                    DataEpochChanged = OnDataEpochChanged,
+                    KnownDataEpoch = () => Interlocked.Read(ref sentEpoch) is long epoch && epoch >= 0 ? epoch : (long?)null,
+                    Stored = attachments.Stored,
+                    Dropped = attachments.Dropped,
                 });
         }
 
@@ -230,13 +286,25 @@ namespace HintDotSdk.Core
 
                 started = true;
                 state = store.Load();
+                Interlocked.Exchange(ref sentEpoch, state.DataEpoch ?? -1);
+                attachments.Load();
                 if (!Collecting)
                 {
                     queue.Clear();
+                    attachments.Clear();
                     return;
                 }
 
                 StartHelpers();
+                if (config.CollectStartup)
+                {
+                    /* Before Begin, which stores this build as the last one started. */
+                    gameStart = new GameStart
+                    {
+                        FirstOfBuild = !string.IsNullOrEmpty(config.Build) && state.Build != config.Build,
+                    };
+                }
+
                 Begin(host.Clock.UtcNow);
             }
         }
@@ -390,10 +458,11 @@ namespace HintDotSdk.Core
         }
 
         /*
-         * From the dispatcher, outside its lock: the server named the app's data epoch. Another than the kept one means
-         * the app's data was deleted there, so the level counts start again, as for a new install. The first one an
-         * install learns is only kept: whether a deletion came before cannot be told. Not collecting, nothing is kept:
-         * the answer was to a message sent without consent, or came after a "no" or an opt-out.
+         * From the dispatcher, outside its lock: an accepted batch's answer named the app's data epoch. The first one an
+         * install learns is only kept: whether a deletion came before cannot be told, and from then on every batch names
+         * it. Another than the kept one is a deletion this install missed (OnDataEpochChanged is the usual way to learn
+         * of one). Not collecting, nothing is kept: the answer was to a message sent without consent, or came after a
+         * "no" or an opt-out.
          */
         private void OnDataEpoch(long epoch)
         {
@@ -404,16 +473,95 @@ namespace HintDotSdk.Core
                     return;
                 }
 
-                if (state.DataEpoch.HasValue && state.Levels.Count > 0)
+                if (state.DataEpoch.HasValue)
                 {
-                    state.Levels.Clear();
-                    levelsFullWarned = false;
-                    Info("The app's data was deleted on the server: the level counts start again.");
+                    StartAgain();
                 }
 
                 state.DataEpoch = epoch;
                 Save();
             }
+        }
+
+        /*
+         * From the dispatcher, outside its lock: the server refused a batch made for the kept data epoch (409
+         * DATA_EPOCH_CHANGED), as the app's data was deleted there, and `refused` holds its lines. Everything queued was
+         * made for that data too, so it goes with the pictures of its messages, and the install starts again from the
+         * new epoch. The players' messages stay, those of the refused batch first, with their pictures: one may have
+         * been written offline after the deletion, and the server, judging each by its time, drops the others. A batch
+         * built before the new epoch was kept is refused too: its messages are queued again and nothing else changes.
+         */
+        private void OnDataEpochChanged(long epoch, IReadOnlyList<string> refused)
+        {
+            lock (gate)
+            {
+                if (!Collecting)
+                {
+                    return;
+                }
+
+                if (state.DataEpoch == epoch)
+                {
+                    foreach (string line in refused ?? new string[0])
+                    {
+                        if (IsMessage(line))
+                        {
+                            queue.Append(line, true);
+                        }
+                    }
+
+                    return;
+                }
+
+                StartAgain();
+                var kept = new List<string>();
+                queue.ClearKeeping(line =>
+                {
+                    if (!IsMessage(line))
+                    {
+                        return false;
+                    }
+
+                    kept.Add(EventIdOf(line));
+                    return true;
+                }, refused);
+                attachments.ClearExcept(kept);
+                state.DataEpoch = epoch;
+                Save();
+            }
+        }
+
+        /* True for a queued line of a player's message (FeedbackRules.EventName). */
+        private static bool IsMessage(string line)
+        {
+            Dictionary<string, object> parsed = JsonReader.TryParseObject(line);
+            return parsed != null && parsed.TryGetValue("name", out object name) && name as string == FeedbackRules.EventName;
+        }
+
+        /* The event id of a queued line, null when it has none. */
+        private static string EventIdOf(string line)
+        {
+            Dictionary<string, object> parsed = JsonReader.TryParseObject(line);
+            return parsed != null && parsed.TryGetValue("event_id", out object id) ? id as string : null;
+        }
+
+        /*
+         * The app's data was deleted on the server, so what the device keeps because the server had it goes: the level
+         * counts, the session count, the first_launch mark and the open session, whose session_start is gone (no
+         * session_end, it would be a row with no start). The next session starts at the next tick, event or return to
+         * the front, on the thread that starts sessions (DeviceProps), as the install's first. The install id, consent
+         * and version stay. Under the gate.
+         */
+        private void StartAgain()
+        {
+            state.Levels.Clear();
+            levelsFullWarned = false;
+            state.FirstLaunchSent = false;
+            state.SessionCount = 0;
+            tracker.End();
+            gameStart = null;
+            state.Session = null;
+            Info("The app's data was deleted on the server: the next session starts as the install's first.");
         }
 
         /* A game event proves play: an engine that reported a focus loss may never report the return. */
@@ -430,7 +578,7 @@ namespace HintDotSdk.Core
                 EndSession("timeout", quietSince.Value);
             }
 
-            if (tracker.Current != null)
+            if (tracker.IsOpen)
             {
                 Heartbeat(true, now);
             }
@@ -552,17 +700,22 @@ namespace HintDotSdk.Core
         /// <para>
         /// Checked on the device, each with a warning and never an exception: a <c>null</c>, empty or blank text is not
         /// sent. A text over <see cref="FeedbackRules.MaxTextLength"/> characters is sent cut. A category other than
-        /// <see cref="FeedbackRules.Bug"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
+        /// <see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Idea"/> or <see cref="FeedbackRules.Other"/> is left out, the text still goes.
         /// Properties that break <see cref="EventRules"/> are left out. More than <see cref="FeedbackRules.MaxPerMinute"/>
         /// messages in a minute are dropped.
         /// </para>
         /// </remarks>
         /// <param name="text">what the player wrote</param>
-        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
+        /// <param name="category"><see cref="FeedbackRules.Bug"/>, <see cref="FeedbackRules.Idea"/>, <see cref="FeedbackRules.Other"/> or <c>null</c></param>
         /// <param name="props">the game's own properties (the level, a save slot), may be <c>null</c>. Copied</param>
         /// <param name="attachDetails">true when the player chose to attach technical details</param>
+        /// <param name="attachScreenshot">true to send the picture <see cref="KeepScreenshot"/> took with the message,
+        /// when the player chose to attach it. Every call drops the kept picture, sent or not</param>
+        /// <param name="attachSave">true to send the save <see cref="CaptureFeedbackSave"/> took with the message, when
+        /// the player chose to attach it. The message does not wait for it: a save still compressing follows once it
+        /// is ready. Every call drops the kept save, sent or not</param>
         public void SendFeedback(string text, string category = null, IDictionary<string, object> props = null,
-            bool attachDetails = false)
+            bool attachDetails = false, bool attachScreenshot = false, bool attachSave = false)
         {
             lock (gate)
             {
@@ -571,10 +724,35 @@ namespace HintDotSdk.Core
                     return;
                 }
 
+                byte[] screenshot = keptScreenshot;
+                keptScreenshot = null;
+                SaveCapture save = keptSave;
+                keptSave = null;
+                if (!attachSave && save != null)
+                {
+                    save.Release(log);
+                    save = null;
+                }
+
+                if (!attachScreenshot)
+                {
+                    screenshot = null;
+                }
+                else if (screenshot != null)
+                {
+                    string refused = ScreenshotRules.Problem(screenshot);
+                    if (refused != null)
+                    {
+                        log.Warn(refused);
+                        screenshot = null;
+                    }
+                }
+
                 string sent = FeedbackRules.Text(text, out bool cut);
                 if (sent == null)
                 {
                     log.Warn("A feedback message without text is not sent.");
+                    save?.Release(log);
                     return;
                 }
 
@@ -586,8 +764,9 @@ namespace HintDotSdk.Core
 
                 if (!FeedbackRules.IsCategory(category))
                 {
-                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "' and '"
-                             + FeedbackRules.Other + "': the message is sent without a category.");
+                    log.Warn("Feedback category '" + category + "' is not one of '" + FeedbackRules.Bug + "', '"
+                             + FeedbackRules.Idea + "' and '" + FeedbackRules.Other
+                             + "': the message is sent without a category.");
                     category = null;
                 }
 
@@ -601,6 +780,7 @@ namespace HintDotSdk.Core
                         feedbackLimitWarned = true;
                     }
 
+                    save?.Release(log);
                     return;
                 }
 
@@ -612,18 +792,20 @@ namespace HintDotSdk.Core
                 }
 
                 string attached = attachDetails ? logTail.Text() : null;
+                string eventId;
                 if (Collecting)
                 {
                     Wake(now);
                     EnsureSession(now);
-                    Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
+                    eventId = Emit(FeedbackRules.EventName, clean, now, tracker.Current.Id, tracker.NextSeq(),
                         log: string.IsNullOrEmpty(attached) ? null : attached, text: sent);
                 }
                 else
                 {
+                    eventId = UuidV7.New(now);
                     dispatcher.Hold(new HintDotEvent
                     {
-                        EventId = UuidV7.New(now),
+                        EventId = eventId,
                         Name = FeedbackRules.EventName,
                         ClientTime = now,
                         AppVersion = attachDetails ? config.AppVersion ?? string.Empty : null,
@@ -634,11 +816,258 @@ namespace HintDotSdk.Core
                         Log = string.IsNullOrEmpty(attached) ? null : attached,
                         Text = sent,
                     }.ToJson());
-                    Info("Holding a feedback message sent without consent.");
+                    Info("A feedback message is waiting to be sent (in memory only: the player gave no consent).");
+                }
+
+                if (screenshot != null)
+                {
+                    /* Without consent the message lives in memory only, and so does its picture. */
+                    attachments.AddScreenshot(eventId, screenshot, onDisk: Collecting);
+                }
+
+                if (save != null)
+                {
+                    attachments.AddSave(eventId, save);
                 }
             }
 
             dispatcher.Flush();
+        }
+
+        /// <summary>
+        /// Keeps <paramref name="jpeg"/>, the frame the engine layer took when the player opened the feedback form, for
+        /// the next <see cref="SendFeedback"/> with <c>attachScreenshot</c>. A new picture replaces the kept one, and
+        /// <c>null</c> drops it (a capture that failed). Kept in memory only until that call. Thread-safe.
+        /// </summary>
+        /// <param name="jpeg">a JPEG, or <c>null</c>. Not copied: do not change it after</param>
+        public void KeepScreenshot(byte[] jpeg)
+        {
+            lock (gate)
+            {
+                keptScreenshot = jpeg;
+            }
+        }
+
+        /// <summary>
+        /// Registers the game's save provider, which <see cref="CaptureFeedbackSave"/> calls: it returns the save to
+        /// attach to a feedback message (<see cref="HintDotSave.FromBytes"/> or <see cref="HintDotSave.FromFile"/>), or
+        /// <c>null</c> when there is none now. A game that can serialise its state at any moment returns a fresh
+        /// snapshot, one that cannot returns its last checkpoint. <c>null</c> removes the provider. Thread-safe.
+        /// </summary>
+        public void SetFeedbackSaveProvider(Func<HintDotSave> provider)
+        {
+            lock (gate)
+            {
+                saveProvider = provider;
+                asyncSaveProvider = null;
+            }
+        }
+
+        /// <summary>
+        /// As <see cref="SetFeedbackSaveProvider"/>, for a game that needs time to make its save: the provider starts
+        /// it and returns at once, and its task ends with the save, or with <c>null</c> when there is none. The message
+        /// never waits for it. When the player sends first, the save follows its message as soon as it is there. A game
+        /// that quits before that loses the save, not the message. Replaces the other kind of provider, and <c>null</c>
+        /// removes it. Thread-safe.
+        /// </summary>
+        /// <param name="provider">called on the thread of <see cref="CaptureFeedbackSave"/>. Its token is cancelled when
+        /// nobody needs the save any more (<see cref="DiscardFeedback"/>, a message sent without it, a new capture, a
+        /// "no"): the game may then stop and end the task as cancelled. Its task may end on any thread</param>
+        public void SetFeedbackSaveProviderAsync(Func<CancellationToken, Task<HintDotSave>> provider)
+        {
+            lock (gate)
+            {
+                asyncSaveProvider = provider;
+                saveProvider = null;
+            }
+        }
+
+        /// <summary>
+        /// Drops the picture and the save kept for the next <see cref="SendFeedback"/>, from disk too: the player closed
+        /// the form without sending. A save the game is still making is told to stop. A message already sent keeps its
+        /// files. Thread-safe.
+        /// </summary>
+        public void DiscardFeedback()
+        {
+            lock (gate)
+            {
+                keptScreenshot = null;
+                DropKeptSave();
+            }
+        }
+
+        /// <summary>
+        /// Takes the player's save for the next <see cref="SendFeedback"/> with <c>attachSave</c>, at the moment the
+        /// player decided to report, before the form opens: by the time they send, a checkpoint may have been written
+        /// over. Calls the save provider on this thread, then copies and gzip-compresses the save on a worker thread, so
+        /// a large file never stalls a frame. A new capture replaces the kept one. With consent the copy is kept on
+        /// disk, without consent in memory only.
+        /// </summary>
+        /// <remarks>
+        /// Never throws. No provider, a provider that throws or returns a save with neither bytes nor a file, a file
+        /// that cannot be read or compressed ends with -1 and a warning. A provider that returns <c>null</c> ends with -1
+        /// and no warning. A save larger than the server takes is refused at its upload, with a warning.
+        /// </remarks>
+        /// <param name="done">called once with the save's size in bytes after compression, or -1 when there is none.
+        /// Called on the worker thread, or on this one when the capture ends at once; may be <c>null</c></param>
+        public void CaptureFeedbackSave(Action<long> done)
+        {
+            SaveCapture capture;
+            HintDotSave save = null;
+            Task<HintDotSave> making = null;
+            bool onDisk;
+            DateTime now;
+            lock (gate)
+            {
+                if (!Open())
+                {
+                    Report(done, -1);
+                    return;
+                }
+
+                DropKeptSave();
+                if (saveProvider == null && asyncSaveProvider == null)
+                {
+                    log.Warn("No feedback save provider is set (SetFeedbackSaveProvider): no save was captured.");
+                    Report(done, -1);
+                    return;
+                }
+
+                now = host.Clock.UtcNow;
+                capture = new SaveCapture(UuidV7.New(now), null);
+                try
+                {
+                    if (asyncSaveProvider != null)
+                    {
+                        making = asyncSaveProvider(capture.Unwanted);
+                    }
+                    else
+                    {
+                        save = saveProvider();
+                    }
+                }
+                catch (Exception e)
+                {
+                    WarnProviderFailed(e);
+                    Report(done, -1);
+                    return;
+                }
+
+                if (making == null && !IsUsable(save))
+                {
+                    Report(done, -1);
+                    return;
+                }
+
+                keptSave = capture;
+                onDisk = Collecting;
+            }
+
+            if (making == null)
+            {
+                Compress(capture, save, onDisk, now, done);
+            }
+            else if (making.IsCompleted)
+            {
+                Made(capture, making, onDisk, done);
+            }
+            else
+            {
+                /* On the thread the game ends its task on: a browser has no other. */
+                making.ContinueWith(task => Made(capture, task, onDisk, done), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+
+        /* The game's task ended: its save is compressed, anything else ends the capture. */
+        private void Made(SaveCapture capture, Task<HintDotSave> task, bool onDisk, Action<long> done)
+        {
+            HintDotSave save = null;
+            if (task.IsFaulted)
+            {
+                WarnProviderFailed(task.Exception.GetBaseException());
+            }
+            else if (!task.IsCanceled)
+            {
+                save = task.Result;
+            }
+
+            if (!IsUsable(save))
+            {
+                capture.Fail();
+                Report(done, -1);
+                return;
+            }
+
+            Compress(capture, save, onDisk, host.Clock.UtcNow, done);
+        }
+
+        private void Compress(SaveCapture capture, HintDotSave save, bool onDisk, DateTime now, Action<long> done)
+        {
+            if (save.Bytes != null)
+            {
+                /* Copied here, so the game may change its buffer once this returns. */
+                save = HintDotSave.FromBytes(save.Name, (byte[])save.Bytes.Clone(), save.SavedAtUtc);
+            }
+
+            capture.Name = SaveCapture.CleanName(save.Name, save.Path);
+            if (host.BackgroundWrites)
+            {
+                ThreadPool.QueueUserWorkItem(_ => Report(done, capture.Compress(save, SaveFolder, onDisk, now, log)));
+            }
+            else
+            {
+                Report(done, capture.Compress(save, SaveFolder, onDisk, now, log));
+            }
+        }
+
+        private void WarnProviderFailed(Exception e)
+        {
+            log.Warn("The feedback save provider failed: no save was captured (" + e.Message + ").");
+        }
+
+        /* Whether the provider gave a save. None now (null) is no problem, one without content is. */
+        private bool IsUsable(HintDotSave save)
+        {
+            if (save == null)
+            {
+                return false;
+            }
+
+            if (save.Bytes != null || !string.IsNullOrEmpty(save.Path))
+            {
+                return true;
+            }
+
+            log.Warn("The feedback save provider returned a save with neither bytes nor a file: no save was captured.");
+            return false;
+        }
+
+        /* The folder of saves: captures being compressed and saves waiting for their upload. */
+        private string SaveFolder => Path.Combine(Directory, "saves");
+
+        /* Lets the kept save go, its file too. Under the lock. */
+        private void DropKeptSave()
+        {
+            keptSave?.Release(log);
+            keptSave = null;
+        }
+
+        private void Report(Action<long> done, long size)
+        {
+            if (done == null)
+            {
+                return;
+            }
+
+            try
+            {
+                done(size);
+            }
+            catch (Exception e)
+            {
+                log.Warn("A feedback save callback threw: " + e.Message);
+            }
         }
 
         /// <summary>
@@ -675,7 +1104,7 @@ namespace HintDotSdk.Core
                 if (config.Mode == HintDotMode.Anonymous)
                 {
                     state.Consent = answer;
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
@@ -683,10 +1112,13 @@ namespace HintDotSdk.Core
                 {
                     /* Refused or withdrawn: nothing queued leaves the device, and nothing more is collected. */
                     tracker.End();
+                    gameStart = null;
                     queue.Clear();
+                    attachments.Clear();
+                    DropKeptSave();
                     dispatcher.Reset();
                     state = new SdkState { Consent = HintDotConsent.Denied, Version = state.Version, Build = state.Build };
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
@@ -723,15 +1155,18 @@ namespace HintDotSdk.Core
                 if (optedOut)
                 {
                     tracker.End();
+                    gameStart = null;
                     queue.Clear();
+                    attachments.Clear();
+                    DropKeptSave();
                     dispatcher.Reset();
                     state = new SdkState { OptedOut = true, Version = state.Version, Build = state.Build };
-                    store.Save(state);
+                    Save();
                     return;
                 }
 
                 state.OptedOut = false;
-                store.Save(state);
+                Save();
                 if (Collecting)
                 {
                     StartHelpers();
@@ -745,7 +1180,8 @@ namespace HintDotSdk.Core
         /// every <see cref="SaveInterval"/>, sends a <c>heartbeat</c> at once when the focused session has
         /// queued nothing for <see cref="HeartbeatInterval"/> and the device is online, and sends when a
         /// send is due. Each call tells the freeze watch (<see cref="HintDotHost.WatchHangs"/>) the main thread
-        /// is alive, so call it from the main thread only.
+        /// is alive, so call it from the main thread only. The tick after a freeze of
+        /// <see cref="HangWatch.SurvivedThreshold"/> or more queues a <see cref="FreezeEvent"/>.
         /// </summary>
         public void Tick()
         {
@@ -766,21 +1202,28 @@ namespace HintDotSdk.Core
             }
 
             dispatcher.Tick(heldOnly);
+            attachments.Tick();
         }
 
         /* Tick's part for a collecting SDK. Under the lock. */
         private void TickCollecting()
         {
             DateTime now = host.Clock.UtcNow;
-            hangs?.Beat(now, tracker.Active);
             DateTime? quietSince = tracker.Advance(now);
+            BeatWatch(now, quietSince.HasValue);
             if (quietSince.HasValue)
             {
                 EndSession("timeout", quietSince.Value);
             }
 
+            /* Played with no session open: the app's data was deleted on the server and its session went with it. */
+            if (tracker.Active && !tracker.IsOpen)
+            {
+                StartSession(now);
+            }
+
             /* Back from a freeze: the stored session must stop saying it is frozen. */
-            if (tracker.Current != null && (stallRecorded || now - lastSave >= SaveInterval))
+            if (tracker.IsOpen && (stallRecorded || now - lastSave >= SaveInterval))
             {
                 SaveSession(now);
             }
@@ -788,7 +1231,7 @@ namespace HintDotSdk.Core
             stallRecorded = false;
 
             /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
-            if (tracker.Active && tracker.Current != null && now - lastEmit >= HeartbeatInterval
+            if (tracker.Active && tracker.IsOpen && now - lastEmit >= HeartbeatInterval
                 && host.IsOnline())
             {
                 Heartbeat(true, now);
@@ -798,6 +1241,33 @@ namespace HintDotSdk.Core
             {
                 queue.Persist();
             }
+        }
+
+        /*
+         * Tells the freeze watch the main thread is alive and queues the freeze that ended with it. A silence that
+         * timed the session out is no freeze: the session ends where it began. Under the lock.
+         */
+        private void BeatWatch(DateTime now, bool timedOut)
+        {
+            Freeze? freeze = hangs?.Beat(now, tracker.Active);
+            bool whileLoading = loadedSinceBeat;
+            loadedSinceBeat = loading;
+            if (!freeze.HasValue || timedOut || !tracker.IsOpen || freezesSent >= MaxFreezesPerSession)
+            {
+                return;
+            }
+
+            freezesSent++;
+            var props = new Dictionary<string, object>
+            {
+                ["duration_ms"] = (long)freeze.Value.Duration.TotalMilliseconds,
+            };
+            if (whileLoading)
+            {
+                props["loading"] = true;
+            }
+
+            Emit(FreezeEvent, props, freeze.Value.Since, tracker.Current.Id, tracker.NextSeq());
         }
 
         /// <summary>
@@ -814,7 +1284,7 @@ namespace HintDotSdk.Core
 
             lock (gate)
             {
-                if (!Open() || !Collecting || tracker.Current == null)
+                if (!Open() || !Collecting || !tracker.IsOpen)
                 {
                     return;
                 }
@@ -824,9 +1294,75 @@ namespace HintDotSdk.Core
         }
 
         /// <summary>
+        /// Hands in the memory the game takes, in bytes: <paramref name="usedBytes"/> what the process holds in RAM,
+        /// <paramref name="committedBytes"/> what the system promised it. May be called every frame, one reading a
+        /// second counts. 0 or less is no reading. A peak <see cref="MemorySaveStepMb"/> MB above the last saved one
+        /// saves the session at once. Does nothing when <see cref="HintDotConfig.CollectMemory"/> is off.
+        /// </summary>
+        public void Memory(long usedBytes, long committedBytes)
+        {
+            if (!config.CollectMemory)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                if (!Open() || !Collecting || !tracker.IsOpen)
+                {
+                    return;
+                }
+
+                DateTime now = host.Clock.UtcNow;
+                if (memoryStats.Add(now, usedBytes, committedBytes) && memoryStats.PeakMb >= savedPeakMb + MemorySaveStepMb)
+                {
+                    SaveSession(now);
+                }
+            }
+        }
+
+        /// <summary>
+        /// The first frame after the game's first scene is loaded, <paramref name="processAgeMs"/> milliseconds after
+        /// the process started (<see cref="ProcessAge"/>), <c>null</c> when that is not known. Sent on
+        /// <c>session_end</c> of the session the process began with, and saved at once. Only the first call counts.
+        /// Ignored in any other session, and in a process that began without the player's permission to collect.
+        /// </summary>
+        public void FirstFrame(long? processAgeMs)
+        {
+            MarkStart(GameStart.FirstFrame, processAgeMs);
+        }
+
+        /// <summary>
+        /// The player can play now, usually the menu is up. <paramref name="processAgeMs"/> and everything else as in
+        /// <see cref="FirstFrame"/>. Only the first call counts, so a game may call it each time its menu opens.
+        /// </summary>
+        public void GameReady(long? processAgeMs)
+        {
+            MarkStart(GameStart.Ready, processAgeMs);
+        }
+
+        private void MarkStart(int stage, long? processAgeMs)
+        {
+            lock (gate)
+            {
+                if (!Open() || !Collecting || gameStart == null || !tracker.IsOpen)
+                {
+                    return;
+                }
+
+                if (!gameStart.Reach(stage, processAgeMs))
+                {
+                    return;
+                }
+
+                SaveSession(host.Clock.UtcNow);
+            }
+        }
+
+        /// <summary>
         /// Marks a load the game blocks on, such as a scene load: <c>true</c> before it, <c>false</c> after it.
-        /// The seconds with any loading in them are left out of the frame rate. Optional: a game that never calls
-        /// it is measured whole.
+        /// The seconds with any loading in them are left out of the frame rate, and a freeze during it is marked
+        /// <c>loading</c>. Optional: a game that never calls it is measured whole.
         /// </summary>
         public void SetLoading(bool isLoading)
         {
@@ -835,6 +1371,7 @@ namespace HintDotSdk.Core
                 if (loading != isLoading)
                 {
                     loading = isLoading;
+                    loadedSinceBeat |= isLoading;
                     frameStats.Spoil();
                 }
             }
@@ -905,7 +1442,7 @@ namespace HintDotSdk.Core
                 collecting = Collecting;
                 closed = true;
                 hangs?.Dispose();
-                if (tracker.Current != null)
+                if (tracker.IsOpen)
                 {
                     DateTime now = host.Clock.UtcNow;
                     DateTime? quietSince = tracker.Advance(now);
@@ -941,6 +1478,7 @@ namespace HintDotSdk.Core
         private void Save()
         {
             store.Save(state);
+            Interlocked.Exchange(ref sentEpoch, state.DataEpoch ?? -1);
         }
 
         private bool Open()
@@ -969,18 +1507,18 @@ namespace HintDotSdk.Core
                 bool wasActive = tracker.Active;
                 DateTime? quietSince = change(now);
                 frameStats.Spoil();
-                hangs?.Beat(now, tracker.Active);
+                BeatWatch(now, quietSince.HasValue);
                 if (quietSince.HasValue)
                 {
                     EndSession("timeout", quietSince.Value);
                 }
 
                 send = !tracker.Active;
-                if (tracker.Active && tracker.Current == null)
+                if (tracker.Active && !tracker.IsOpen)
                 {
                     StartSession(now);
                 }
-                else if (send && tracker.Current != null)
+                else if (send && tracker.IsOpen)
                 {
                     /* Once per step away: losing focus and then pausing is one absence. */
                     if (wasActive)
@@ -1013,8 +1551,19 @@ namespace HintDotSdk.Core
                 /* Killed, frozen or crashed: the session ends where it was last saved. */
                 Dictionary<string, object> props = SessionEndProps(left, left.LastActivity, "recovered");
                 CrashInfo crash = CrashReports.FindBetween(host.CrashFolder, left.StartedAt, now);
-                props["cause"] = crash != null ? "crash" : left.StalledSince.HasValue ? "hang" : "unknown";
-                if (crash == null && left.StalledSince.HasValue)
+                ExitCause cause = ExitCause.Of(crash != null, ExitOf(left), left.StalledSince.HasValue);
+                props["cause"] = cause.Cause;
+                if (cause.Anr)
+                {
+                    props["anr"] = true;
+                }
+
+                if (cause.Foreground.HasValue)
+                {
+                    props["foreground"] = cause.Foreground.Value;
+                }
+
+                if (cause.Cause == "hang" && left.StalledSince.HasValue)
                 {
                     props["stalled_at"] = HintDotEvent.Iso(left.StalledSince.Value);
                 }
@@ -1029,12 +1578,6 @@ namespace HintDotSdk.Core
             }
 
             StartSession(now);
-            if (state.InstallId != null && !state.FirstLaunchSent)
-            {
-                TrackLocked("first_launch", new Dictionary<string, object>(), now);
-                state.FirstLaunchSent = true;
-            }
-
             if (state.Version != null && (state.Version != config.AppVersion || BuildChanged()))
             {
                 /* The build id is a GUID nobody can read, so the event says what changed instead of sending it. */
@@ -1051,6 +1594,25 @@ namespace HintDotSdk.Core
             if (!string.IsNullOrEmpty(config.Build)) state.Build = config.Build;
             Save();
             dispatcher.Flush();
+        }
+
+        /* The system's record of the run the session was left open in, null for none or when it cannot be read. */
+        private ProcessExit ExitOf(SessionSnapshot left)
+        {
+            if (host.RecentExits == null || left.ProcessId == 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return ExitCause.Find(host.RecentExits(), left);
+            }
+            catch (Exception e)
+            {
+                log.Warn("Could not read how the last run ended: " + e.Message);
+                return null;
+            }
         }
 
         /*
@@ -1097,7 +1659,7 @@ namespace HintDotSdk.Core
             if (hangs == null && host.WatchHangs)
             {
                 hangs = new HangWatch(host.Clock, RecordStall);
-                hangs.Beat(host.Clock.UtcNow, tracker.Active);
+                hangs.Reset(host.Clock.UtcNow, tracker.Active);
                 if (host.BackgroundWrites)
                 {
                     hangs.Run();
@@ -1127,6 +1689,7 @@ namespace HintDotSdk.Core
                 open.StalledSince = since;
                 state.Session = open;
                 Save();
+                savedPeakMb = memoryStats.PeakMb;
                 stallRecorded = true;
                 return true;
             }
@@ -1170,7 +1733,7 @@ namespace HintDotSdk.Core
                 EndSession("timeout", quietSince.Value);
             }
 
-            if (tracker.Current == null)
+            if (!tracker.IsOpen)
             {
                 StartSession(now);
             }
@@ -1184,6 +1747,10 @@ namespace HintDotSdk.Core
             warnings.Reset();
             logs.Reset();
             frameStats.Reset();
+            memoryStats.Reset();
+            savedPeakMb = 0;
+            freezesSent = 0;
+            hangs?.Reset(now, tracker.Active);
             var device = new Dictionary<string, object>();
             try
             {
@@ -1214,6 +1781,16 @@ namespace HintDotSdk.Core
 
             Emit("session_start", props, now, tracker.Current.Id, tracker.NextSeq());
             SaveSession(now);
+            /*
+             * At the install's first session, or its first since the app's data was deleted (OnDataEpoch). Marked sent
+             * only after the session is stored: a kill between the two sends it again in session 2, never loses it.
+             */
+            if (state.InstallId != null && !state.FirstLaunchSent)
+            {
+                Emit("first_launch", new Dictionary<string, object>(), now, tracker.Current.Id, tracker.NextSeq());
+                state.FirstLaunchSent = true;
+                Save();
+            }
         }
 
         private void EndSession(string reason, DateTime at)
@@ -1224,7 +1801,8 @@ namespace HintDotSdk.Core
                 return;
             }
 
-            AddFrames(ended);
+            AddMeasures(ended);
+            gameStart = null;
             Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);
             state.Session = null;
             Save();
@@ -1234,28 +1812,33 @@ namespace HintDotSdk.Core
         {
             state.Session = Snapshot();
             Save();
+            savedPeakMb = memoryStats.PeakMb;
             lastSave = now;
         }
 
-        /* The open session as it is saved: with the frames counted so far and the quality level. Null when none is open. */
+        /* The open session as it is saved: with the frames, memory and start so far and the quality level. Null when none is open. */
         private SessionSnapshot Snapshot()
         {
             SessionSnapshot open = tracker.Current;
             if (open != null)
             {
-                AddFrames(open);
+                open.ProcessId = host.ProcessId;
+                AddMeasures(open);
             }
 
             return open;
         }
 
-        private void AddFrames(SessionSnapshot session)
+        private void AddMeasures(SessionSnapshot session)
         {
             session.FrameSeconds = config.CollectFps ? frameStats.Histogram() : null;
             session.Quality = quality;
+            session.Memory = memoryStats.Snapshot();
+            session.Start = gameStart?.Copy();
         }
 
-        private void Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
+        /* Queues an event; returns its id. */
+        private string Emit(string name, Dictionary<string, object> props, DateTime at, string sessionId, long seq,
             string stack = null, string log = null, IList<StackFrame> frames = null, long? dataEpoch = null,
             string text = null)
         {
@@ -1284,6 +1867,7 @@ namespace HintDotSdk.Core
             queue.Append(e.ToJson(), EventQueue.IsEssential(name));
             writer?.Signal();
             Info("Queued \"" + name + "\".");
+            return e.EventId;
         }
 
         private void Info(string message)
@@ -1311,7 +1895,7 @@ namespace HintDotSdk.Core
             {
                 state.AnonId = Guid.NewGuid().ToString("D");
                 state.AnonWeek = week;
-                store.Save(state);
+                Save();
             }
 
             return state.AnonId;
@@ -1319,8 +1903,8 @@ namespace HintDotSdk.Core
 
         /*
          * duration_ms is the span from session_start to session_end, the number a reader checks against the
-         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate and
-         * quality level are the session's as last counted or saved.
+         * two timestamps. engaged_ms is the part of it the game was focused and not paused. The frame rate,
+         * memory, start and quality level are the session's as last counted or saved.
          */
         private static Dictionary<string, object> SessionEndProps(SessionSnapshot ended, DateTime at, string reason)
         {
@@ -1332,6 +1916,8 @@ namespace HintDotSdk.Core
                 ["reason"] = reason,
             };
             FrameStats.AddProps(ended.FrameSeconds, props);
+            MemoryStats.AddProps(ended.Memory, props);
+            GameStart.AddProps(ended.Start, props);
             if (ended.Quality != null)
             {
                 props["quality"] = ended.Quality;

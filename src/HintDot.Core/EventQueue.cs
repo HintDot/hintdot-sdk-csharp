@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace HintDotSdk.Core
@@ -340,6 +341,47 @@ namespace HintDotSdk.Core
                 foreach (SealedFile file in sealedFiles.ToArray())
                 {
                     RetireLocked(file.Name);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Deletes every queued event as <see cref="Clear"/> does, then queues again, in their order, the lines
+        /// <paramref name="keep"/> accepts: first those of <paramref name="older"/>, then the queue's own. A batch that
+        /// cannot be read loses its lines with it.
+        /// </summary>
+        /// <param name="keep">says which lines stay. Called under the queue's lock: it must not use the queue</param>
+        /// <param name="older">lines already taken out of the queue, older than all it holds (a refused batch), or
+        /// <c>null</c></param>
+        public void ClearKeeping(Predicate<string> keep, IEnumerable<string> older)
+        {
+            lock (gate)
+            {
+                Load();
+                var kept = new List<string>();
+                if (older != null)
+                {
+                    kept.AddRange(older.Where(line => keep(line)));
+                }
+
+                foreach (SealedFile file in sealedFiles)
+                {
+                    if (IsLive(file.Name))
+                    {
+                        kept.AddRange((ReadLines(file.Name) ?? new List<string>()).Where(line => keep(line)));
+                    }
+                }
+
+                if (!currentCleared && currentLines > 0)
+                {
+                    kept.AddRange((ReadLines(CurrentName) ?? new List<string>()).Where(line => keep(line)));
+                }
+
+                kept.AddRange(pending.Where(line => keep(line)));
+                Clear();
+                foreach (string line in kept)
+                {
+                    Append(line, true);
                 }
             }
         }

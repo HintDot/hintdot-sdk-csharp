@@ -41,6 +41,12 @@ namespace HintDotSdk.Core
         public DateTime? StalledSince;
 
         /// <summary>
+        /// The process the session was last saved in (<see cref="HintDotHost.ProcessId"/>), to find the system's
+        /// record of its end. 0 when not known.
+        /// </summary>
+        public int ProcessId;
+
+        /// <summary>
         /// The seconds of play by frames counted in each (<see cref="FrameStats.Histogram"/>), so a recovered
         /// session sends its frame rate. <c>null</c> when none were counted.
         /// </summary>
@@ -48,6 +54,12 @@ namespace HintDotSdk.Core
 
         /// <summary>The game's quality level as last handed in (<see cref="HintDotClient.SetQuality"/>). <c>null</c> when none was.</summary>
         public string Quality;
+
+        /// <summary>The memory the game took, so a recovered session sends it. <c>null</c> when none was read.</summary>
+        public MemorySnapshot Memory;
+
+        /// <summary>How the game started. <c>null</c> for a session that did not begin with its process.</summary>
+        public GameStart Start;
     }
 
     /// <summary>What the SDK keeps between launches in <c>state.json</c>.</summary>

@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.1.0-rc.8
+
+- **Why the system closed the game:** with `HintDotHost.ProcessId` and `RecentExits`, Android's records of ended runs,
+  `session_end` of a session left open says more in `cause`: `crash`, `hang` with `anr: true` when Android closed the game as
+  not responding, and the new `memory` and `user`. `foreground` says whether the player saw the game. `ExitCause` holds the rule.
+- **Freezes the game came back from:** the first tick after 2 seconds or more without one queues a `freeze` event with
+  `duration_ms`, and `loading` when `SetLoading` was on during it. At most 20 a session. A sleeping machine, an
+  unfocused game and the load before the first tick are not freezes. Only with `HintDotHost.WatchHangs`.
+  `HangWatch.Beat` returns the freeze it ended, and `HangWatch.Reset` starts the count again.
+- **The memory the game takes:** `HintDotClient.Memory` takes a reading a second, and `session_end` carries the highest
+  one, the median and the number of seconds (`mem_peak_mb`, `mem_median_mb`, `mem_seconds`), and the highest committed
+  memory where the system tells it (`mem_committed_peak_mb`). A jump of 64 MB is saved at once, so a session that ran out
+  of memory still sends it on the next launch. `HintDotConfig.CollectMemory = false` turns it off.
+- **How the game starts:** `HintDotClient.FirstFrame` and `GameReady` time the start from the start of the process
+  (`ProcessAge`). `session_end` of the first session of a launch carries `start_ms`, `start_ready_ms`, how far the start
+  got (`start_stage`) and whether it was the first launch of the build (`start_first`). In full mode a launch in which
+  the player gives the consent sends none. `HintDotConfig.CollectStartup = false` turns it off.
+- **An idea category for feedback:** `FeedbackRules.Idea` (`"idea"`) beside `Bug` and `Other`, for a feature or a
+  change the player asks for.
+- **The app's data deleted on HintDot starts the install again:** every batch names the data epoch it was made for. A batch the server
+  refuses as made for deleted data (HTTP 409, `DATA_EPOCH_CHANGED`) drops what was queued but the players' feedback messages, which go again with their screenshots (one written offline after the deletion is kept), ends the open session
+  without a `session_end` and starts a new one at the next tick, event or return to the front, with `session_start`,
+  `session_num` 1 and `first_launch`, under the same install id. Stability, Retention and the first-session funnel see
+  the player again without a restart of the game.
+- **A screenshot with a feedback message:** `HintDotClient.KeepScreenshot` keeps the JPEG the engine layer took, and
+  `SendFeedback(..., attachScreenshot: true)` sends it. The picture goes in its own request once the server stored the
+  message, and is dropped with a message that was refused. With consent it waits on disk while offline and goes at the
+  next launch. Without consent it stays in memory only. A "no" or an opt-out drops every picture
+  that waits, in memory too. A picture that is not a JPEG is not
+  sent, with a warning, and the message still goes.
+- **Feedback files wait by size, not by number:** any number of pictures and saves waits, up to
+  `HintDotConfig.MaxFeedbackFilesMb` on disk, 200 by default, and 25 MB in memory without consent. Past it the oldest
+  file goes with a warning, never the newest message's, and its message is still sent. How large one file may be is the
+  server's to say: `ScreenshotRules.MaxBytes` and `MaxSide` are gone, and a refusal's warning carries the server's reason.
+- **The verbose log names the server that gave no answer,** so a forgotten port shows, and says that a message without
+  consent is still waiting to be sent.
+- **A save that takes the game long:** `HintDotClient.SetFeedbackSaveProviderAsync` takes a provider that returns a task. The
+  message goes at once and the save follows it. A token tells the game when nobody needs the save any more.
+- **`HintDotClient.DiscardFeedback`:** the player closed the form. The kept picture and save are dropped, from disk too.
+- **A save file with a feedback message:** `HintDotClient.SetFeedbackSaveProvider` registers the game's provider,
+  which returns `HintDotSave.FromBytes` or `HintDotSave.FromFile`. `CaptureFeedbackSave` calls it when the player opens
+  the form, copies and gzip-compresses the save on a worker thread and reports its size, and
+  `SendFeedback(..., attachSave: true)` sends it after the message, with its name and when it was written. The message
+  never waits for it. A file the game writes while the SDK reads it is not sent either, with a warning. With consent
+  it waits on disk, without consent in memory only. `HintDotConfig.SaveFilesOnWifiOnly`, on by default,
+  holds it while
+  `HintDotHost.IsUnmetered` says the connection is metered. A save that fails or takes long to upload never holds a
+  screenshot: each retries on its own.
+- **A screenshot or save the service does not store** (HTTP 409: the app takes none, or the player reached the day's
+  limit set in the app's settings) is dropped with a warning that says so.
+- **`ITransport.PostFile`:** a new member for the files of feedback messages, from bytes or streamed from a file. A
+  transport of your own implements it.
+- **`ScreenshotMarkup`:** the player's marks on a screenshot before it is sent, on raw RGBA pixels: pen strokes, opaque
+  boxes that hide a part, Undo and Clear, and the mapping of a point on screen to the picture's pixels.
+
 ## 0.1.0-rc.7
 
 - **`app_update` says what changed:** a new property `changed` with the value `version` (a new version number) or `rebuild` (a new build of the same version).

@@ -31,6 +31,9 @@ namespace HintDotSdk.Core
         /// <summary>The open session as it stands, or <c>null</c> when none is open.</summary>
         public SessionSnapshot Current => current == null ? null : Copy(current);
 
+        /// <summary>True while a session is open. Copies nothing, so it may be asked every frame.</summary>
+        public bool IsOpen => current != null;
+
         /// <summary>True while the game has focus and is not paused.</summary>
         public bool Active => focused && !paused;
 

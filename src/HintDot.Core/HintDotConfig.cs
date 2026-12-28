@@ -114,6 +114,33 @@ namespace HintDotSdk.Core
         public bool CollectFps = true;
 
         /// <summary>
+        /// Whether <see cref="HintDotClient.Memory"/> counts readings, so <c>session_end</c> carries the memory the
+        /// game took. On by default: one reading a second.
+        /// </summary>
+        public bool CollectMemory = true;
+
+        /// <summary>
+        /// Whether the first session of a process carries how the game started
+        /// (<see cref="HintDotClient.FirstFrame"/>, <see cref="HintDotClient.GameReady"/>). On by default.
+        /// </summary>
+        public bool CollectStartup = true;
+
+        /// <summary>
+        /// Whether a feedback message's save file waits for an unmetered connection (Wi-Fi, Ethernet) before it is
+        /// uploaded, so a player's mobile data is not spent on a large file. On by default. The message and its
+        /// screenshot never wait. See <see cref="HintDotHost.IsUnmetered"/>.
+        /// </summary>
+        public bool SaveFilesOnWifiOnly = true;
+
+        /// <summary>
+        /// The most space, in megabytes, that the pictures and saves of feedback messages take on the player's disk while
+        /// they wait to be sent. Default 200. Past it the oldest file is dropped with a warning, and its message still
+        /// goes. The files of the newest message are kept whatever their size. Without consent files wait in memory
+        /// instead, at most 25 MB of them. How large one file may be is the server's to say.
+        /// </summary>
+        public int MaxFeedbackFilesMb = 200;
+
+        /// <summary>
         /// How long <see cref="HintDotClient.Quit"/> may wait in all for the answers to what it sends through
         /// <see cref="HintDotHost.QuitTransport"/>. Default 2 seconds. Zero or less starts the send and does not
         /// wait. The wait ends at the last answer, so a quit on a good network is delayed by its request only.
@@ -146,6 +173,12 @@ namespace HintDotSdk.Core
         public Func<bool> IsOnline = () => true;
 
         /// <summary>
+        /// False while the connection is metered (mobile data): a save file then waits when
+        /// <see cref="HintDotConfig.SaveFilesOnWifiOnly"/> is on. True by default, for a desktop.
+        /// </summary>
+        public Func<bool> IsUnmetered = () => true;
+
+        /// <summary>
         /// The root for the SDK's files (<c>Application.persistentDataPath</c>). The SDK uses
         /// <c>hintdot/&lt;key hash&gt;/</c> inside it.
         /// </summary>
@@ -175,6 +208,17 @@ namespace HintDotSdk.Core
         /// to tell a crash from a kill. <c>null</c> where there is none (other platforms, the Editor).
         /// </summary>
         public string CrashFolder;
+
+        /// <summary>This run's process id where <see cref="RecentExits"/> tells of ended runs, else 0.</summary>
+        public int ProcessId;
+
+        /// <summary>
+        /// The system's records of how recent runs of the game ended (<c>getHistoricalProcessExitReasons</c> on
+        /// Android 11 and later), read once when a session was left open, on the thread that calls
+        /// <see cref="HintDotClient.Start"/>. <c>null</c> where the system keeps none. When it throws, the
+        /// session ends as without records.
+        /// </summary>
+        public Func<IReadOnlyList<ProcessExit>> RecentExits;
 
         /// <summary>
         /// True to watch for freezes (<see cref="HangWatch"/>). False in the Editor, where breakpoints and

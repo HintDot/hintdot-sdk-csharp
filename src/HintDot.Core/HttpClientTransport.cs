@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -23,12 +26,58 @@ namespace HintDotSdk.Core
         /// <inheritdoc />
         public void Post(string url, string json, Action<HttpResult> done)
         {
+            Start(() =>
+            {
+                var request = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+                return request;
+            }, done);
+        }
+
+        /// <inheritdoc />
+        public void PostFile(string url, string apiKey, string contentType, IDictionary<string, string> headers,
+            byte[] body, string path, Action<HttpResult> done)
+        {
+            Start(() =>
+            {
+                HttpContent content;
+                if (body != null)
+                {
+                    content = new ByteArrayContent(body);
+                }
+                else
+                {
+                    /* Read from disk as it goes: a save may be 50 MB. Disposed with the request. */
+                    FileStream file = File.OpenRead(path);
+                    content = new StreamContent(file);
+                    content.Headers.ContentLength = file.Length;
+                }
+
+                content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
+                var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+                request.Headers.Add("X-Api-Key", apiKey);
+                if (headers != null)
+                {
+                    foreach (KeyValuePair<string, string> header in headers)
+                    {
+                        request.Headers.Add(header.Key, header.Value);
+                    }
+                }
+
+                return request;
+            }, done);
+        }
+
+        private void Start(Func<HttpRequestMessage> build, Action<HttpResult> done)
+        {
             Task<HttpResult> request;
             try
             {
-                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                HttpRequestMessage message = build();
                 /* Off the calling thread from the start: the caller may block on the answer. */
-                request = Task.Run(() => Send(url, content));
+                request = Task.Run(() => Send(message));
             }
             catch (Exception)
             {
@@ -40,12 +89,12 @@ namespace HintDotSdk.Core
                 TaskScheduler.Default);
         }
 
-        private async Task<HttpResult> Send(string url, HttpContent content)
+        private async Task<HttpResult> Send(HttpRequestMessage message)
         {
             try
             {
-                using (content)
-                using (HttpResponseMessage response = await client.PostAsync(url, content).ConfigureAwait(false))
+                using (message)
+                using (HttpResponseMessage response = await client.SendAsync(message).ConfigureAwait(false))
                 {
                     string body = response.Content == null
                         ? null

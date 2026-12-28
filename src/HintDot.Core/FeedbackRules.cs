@@ -19,6 +19,9 @@ namespace HintDotSdk.Core
         /// <summary>A bug report.</summary>
         public const string Bug = "bug";
 
+        /// <summary>An idea for the game: a feature, a change, an improvement.</summary>
+        public const string Idea = "idea";
+
         /// <summary>Any other message.</summary>
         public const string Other = "other";
 
@@ -28,8 +31,8 @@ namespace HintDotSdk.Core
         /// <summary>The most messages one running game sends in any minute. More are dropped.</summary>
         public const int MaxPerMinute = 5;
 
-        /// <summary>The categories the server knows: <see cref="Bug"/> and <see cref="Other"/>.</summary>
-        public static readonly IReadOnlyList<string> Categories = new[] { Bug, Other };
+        /// <summary>The categories the server knows: <see cref="Bug"/>, <see cref="Idea"/> and <see cref="Other"/>.</summary>
+        public static readonly IReadOnlyList<string> Categories = new[] { Bug, Idea, Other };
 
         /// <summary>
         /// The text as it is sent: cut to <see cref="MaxTextLength"/>, never inside a surrogate pair.
@@ -63,7 +66,7 @@ namespace HintDotSdk.Core
         /// <summary>True for <c>null</c> (no category) and for each of <see cref="Categories"/>.</summary>
         public static bool IsCategory(string category)
         {
-            return category == null || category == Bug || category == Other;
+            return category == null || category == Bug || category == Idea || category == Other;
         }
 
         /// <summary>

@@ -9,6 +9,17 @@ namespace HintDotSdk.Core.Tests
 {
     public class HintDotClientTests
     {
+        /* A consumer of the released filter can still ask whether to send an error or a log line. */
+        [Test]
+        public void ReleasedFilterSignaturesStillAdmitEachKeyOnce()
+        {
+            var filter = new ErrorFilter();
+            Assert.That(filter.Admit("Fault", "first", null), Is.True);
+            Assert.That(filter.Admit("Fault", "first", null), Is.False);
+            Assert.That(filter.AdmitLogged("Log", "second"), Is.True);
+            Assert.That(filter.AdmitLogged("Log", "second"), Is.False);
+        }
+
         private TempDir temp;
         private FakeClock clock;
         private ListLog log;
@@ -872,6 +883,144 @@ namespace HintDotSdk.Core.Tests
                 "warning:Speed 0 over the limit", "warning:Jump without ground", "error:Jump without ground",
             }), "a line logged every frame goes once, another line of the same method goes too");
             Assert.That(sent[0]["stack"], Is.EqualTo(update), "the stack has its own field");
+        }
+
+        private static List<string> Repeats(IEnumerable<Dictionary<string, object>> events)
+        {
+            return events.Where(e => (string)e["name"] == HintDotClient.ErrorRepeatEvent)
+                .Select(e => e["error_event_id"] + " " + e["repeats"]).ToList();
+        }
+
+        private static string IdOf(IEnumerable<Dictionary<string, object>> events, string name)
+        {
+            return (string)events.First(e => (string)e["name"] == name)["event_id"];
+        }
+
+        /* Scenario E14: the total goes once a minute, only for errors that came again since. */
+        [Test]
+        public void AnErrorThatComesAgainIsCountedOnceAMinute()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.ReportError("OnceException", "once", "");
+            for (int frame = 0; frame < 200; frame++)
+            {
+                client.ReportError("NullReferenceException", "boom", "at Player.Update ()");
+                client.ReportLog(HintDotLogType.Warning, "Speed " + frame, "");
+            }
+
+            DateTime last = clock.UtcNow;
+            client.Tick();
+            Assert.That(Repeats(Queued(client)), Is.Empty, "not before the minute");
+
+            clock.Advance(HintDotClient.RepeatInterval);
+            client.Tick();
+            List<Dictionary<string, object>> events = Queued(client);
+            string error = (string)events.Single(e => (string)e["name"] == "error"
+                && (string)Props(e)["type"] == "NullReferenceException")["event_id"];
+            string warning = IdOf(events, "warning");
+            Assert.That(Repeats(events), Is.EqualTo(new[] { error + " 199", warning + " 199" }));
+            Dictionary<string, object> repeat = events.First(e => (string)e["name"] == HintDotClient.ErrorRepeatEvent);
+            Assert.That(repeat["client_timestamp"], Is.EqualTo(HintDotEvent.Iso(last)), "when it last came");
+
+            clock.Advance(HintDotClient.RepeatInterval);
+            client.Tick();
+            Assert.That(Repeats(Queued(client)), Has.Count.EqualTo(2), "nothing came again");
+
+            client.ReportError("NullReferenceException", "boom", "at Player.Update ()");
+            clock.Advance(HintDotClient.RepeatInterval);
+            client.Tick();
+            Assert.That(Repeats(Queued(client)).Last(), Is.EqualTo(error + " 200"), "the session's total, not what was added");
+        }
+
+        /* Scenario E15: past the cap a known error is still counted. */
+        [Test]
+        public void AKnownErrorIsCountedPastTheCap()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            for (int i = 0; i < 60; i++)
+            {
+                client.ReportError("Error" + i, "boom", "");
+            }
+
+            client.ReportError("Error0", "boom", "");
+            client.ReportError("Error59", "boom", "");
+            client.OnFocus(false);
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Repeats(events), Is.EqualTo(new[] { IdOf(events, "error") + " 1" }));
+        }
+
+        /* Scenario E16: stepping away, a timeout and a quit send the count, and a new session starts from none. */
+        [Test]
+        public void TheCountGoesWhenThePlayerLeavesAndBeforeTheSessionsEnd()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.ReportError("Error", "boom", "");
+            client.ReportError("Error", "boom", "");
+            client.OnFocus(false);
+            string first = IdOf(Queued(client), "error");
+            Assert.That(Repeats(Queued(client)), Is.EqualTo(new[] { first + " 1" }));
+
+            client.ReportError("Error", "boom", "");
+            clock.Advance(TimeSpan.FromMinutes(31));
+            client.OnFocus(true);
+            client.ReportError("Error", "boom", "");
+            client.ReportError("Error", "boom", "");
+            client.Quit();
+
+            List<Dictionary<string, object>> events = Queued(client);
+            string second = (string)events.Last(e => (string)e["name"] == "error")["event_id"];
+            Assert.That(Repeats(events), Is.EqualTo(new[] { first + " 1", first + " 2", second + " 1" }));
+            List<string> names = Names(events);
+            Assert.That(names[names.IndexOf("session_end") - 1], Is.EqualTo(HintDotClient.ErrorRepeatEvent));
+            Assert.That(names.Skip(names.Count - 2), Is.EqualTo(new[] { HintDotClient.ErrorRepeatEvent, "session_end" }));
+        }
+
+        /* Scenario E17: the count is no event of the session: no number, and the heartbeat comes as without it. */
+        [Test]
+        public void ACountTakesNoNumberAndPutsNoHeartbeatOff()
+        {
+            HintDotClient client = Client(HintDotMode.Anonymous);
+            client.Start();
+            client.ReportError("Error", "boom", "");
+            for (int second = 0; second < 95; second++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                client.ReportError("Error", "boom", "");
+                client.Tick();
+            }
+
+            List<Dictionary<string, object>> events = Queued(client);
+            Assert.That(Repeats(events), Has.Count.EqualTo(1));
+            Assert.That(Names(events).Count(n => n == "heartbeat"), Is.EqualTo(3), "at 30, 60 and 90 seconds");
+            Assert.That(events.Where(e => (string)e["name"] != HintDotClient.ErrorRepeatEvent)
+                .Select(e => Convert.ToInt64(e["seq"])), Is.EqualTo(new long[] { 0, 1, 2, 3, 4 }));
+        }
+
+        /* Scenario E18: a "no" and an opt-out drop the count with everything else. */
+        [Test]
+        public void ANoOrAnOptOutDropsTheCount()
+        {
+            HintDotClient client = Client(HintDotMode.Full);
+            client.Start();
+            client.SetConsent(true);
+            client.ReportError("Error", "boom", "");
+            client.ReportError("Error", "boom", "");
+            client.SetConsent(false);
+            clock.Advance(HintDotClient.RepeatInterval);
+            client.Tick();
+            client.OnFocus(false);
+            Assert.That(Queued(client), Is.Empty);
+
+            client.OnFocus(true);
+            client.SetConsent(true);
+            client.ReportError("Error", "boom", "");
+            client.SetOptOut(true);
+            client.Quit();
+            Assert.That(Queued(client), Is.Empty);
         }
 
         /* Scenario E10: warnings and other lines have caps of their own, logged errors share the exceptions'. */

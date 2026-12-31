@@ -62,6 +62,18 @@ namespace HintDotSdk.Core
         /// </summary>
         public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
 
+        /// <summary>
+        /// The event that says how often an error came again in its session: the error's <c>event_id</c> as
+        /// <c>error_event_id</c> and the total so far as <c>repeats</c>. The server keeps it apart from the game's events.
+        /// </summary>
+        public const string ErrorRepeatEvent = "error_repeat";
+
+        /// <summary>
+        /// How often the errors that came again are counted to the server while they go on. Also when the player steps
+        /// away and at the session's end, so a killed game loses at most this much of the count.
+        /// </summary>
+        public static readonly TimeSpan RepeatInterval = TimeSpan.FromMinutes(1);
+
         /// <summary>The recommended event for starting a level, with <c>level</c>.</summary>
         public const string LevelStartEvent = "level_start";
 
@@ -166,6 +178,7 @@ namespace HintDotSdk.Core
         private bool closed;
         private DateTime lastSave;
         private DateTime lastEmit;
+        private DateTime lastRepeats;
         private bool loading;
 
         /* Loading was on at some moment since the last tick: a blocking load begins and ends between two ticks. */
@@ -610,8 +623,8 @@ namespace HintDotSdk.Core
         /// Queues a line of the game's log when <see cref="HintDotConfig.ReportLevel"/> takes its kind: an
         /// error or a failed assertion as an <c>error</c> event (type <c>LogError</c> or <c>LogAssert</c>), a warning
         /// as a <c>warning</c> event, any other line as a <c>log</c> event, each with its stack parsed into
-        /// <c>frames</c>. Once per type and masked message per session (<see cref="ErrorFilter.AdmitLogged"/>):
-        /// a line logged every frame is sent once. Logged errors share the cap of
+        /// <c>frames</c>. Once per type and masked message per session (<see cref="ErrorFilter.AdmitLogged(string, string, DateTime)"/>):
+        /// a line logged every frame is sent once, then counted (<see cref="ErrorRepeatEvent"/>). Logged errors share the cap of
         /// <see cref="ErrorFilter.MaxPerSession"/> distinct ones with exceptions, warnings and other lines have
         /// one each. Cut as <see cref="ReportError"/> cuts.
         /// </summary>
@@ -666,12 +679,15 @@ namespace HintDotSdk.Core
             string sent = EventRules.Cut(stack ?? string.Empty, EventRules.MaxStackLength);
             List<StackFrame> frames = StackParser.Parse(sent);
             string cutMessage = EventRules.Cut(message ?? string.Empty, EventRules.MaxValueLength);
-            if (!(logged ? filter.AdmitLogged(type, cutMessage) : filter.Admit(type, cutMessage, frames)))
+            ReportedError error = logged
+                ? filter.AdmitLogged(type, cutMessage, now)
+                : filter.Admit(type, cutMessage, frames, now);
+            if (error == null)
             {
                 return;
             }
 
-            TrackLocked(name, new Dictionary<string, object>
+            error.EventId = TrackLocked(name, new Dictionary<string, object>
             {
                 ["message"] = cutMessage,
                 ["type"] = EventRules.Cut(type ?? string.Empty, EventRules.MaxValueLength),
@@ -1230,6 +1246,11 @@ namespace HintDotSdk.Core
 
             stallRecorded = false;
 
+            if (tracker.IsOpen && now - lastRepeats >= RepeatInterval)
+            {
+                QueueRepeats(tracker.Current.Id, now);
+            }
+
             /* Offline, a heartbeat would only arrive late, when it says nothing about now. */
             if (tracker.Active && tracker.IsOpen && now - lastEmit >= HeartbeatInterval
                 && host.IsOnline())
@@ -1523,6 +1544,7 @@ namespace HintDotSdk.Core
                     /* Once per step away: losing focus and then pausing is one absence. */
                     if (wasActive)
                     {
+                        QueueRepeats(tracker.Current.Id, now);
                         Heartbeat(false, now);
                     }
 
@@ -1717,12 +1739,42 @@ namespace HintDotSdk.Core
             dispatcher.Flush();
         }
 
-        private void TrackLocked(string name, Dictionary<string, object> props, DateTime now, string stack = null,
+        /*
+         * Queues how often each error of the session came again, for those that did since the last time: the total, so a
+         * lost event is made good by the next one. It takes no number in the session and does not put the heartbeat off,
+         * since the server stores it apart from the session's events and would take the session for silent.
+         */
+        private void QueueRepeats(string sessionId, DateTime now)
+        {
+            lastRepeats = now;
+            foreach (ErrorFilter filter in new[] { errors, warnings, logs })
+            {
+                foreach (ReportedError error in filter.TakeRepeats())
+                {
+                    var e = new HintDotEvent
+                    {
+                        EventId = UuidV7.New(now),
+                        Name = ErrorRepeatEvent,
+                        ClientTime = error.LastAt,
+                        InstallId = state.InstallId,
+                        AnonId = AnonIdFor(error.LastAt),
+                        SessionId = sessionId,
+                        ErrorEventId = error.EventId,
+                        Repeats = error.Repeats,
+                    };
+                    queue.Append(e.ToJson(), false);
+                    writer?.Signal();
+                }
+            }
+        }
+
+        /* Queues an event of the open session, a new one when none is; returns its id. */
+        private string TrackLocked(string name, Dictionary<string, object> props, DateTime now, string stack = null,
             IList<StackFrame> frames = null, long? dataEpoch = null)
         {
             EnsureSession(now);
             SessionSnapshot session = tracker.Current;
-            Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames, dataEpoch);
+            return Emit(name, props, now, session.Id, tracker.NextSeq(), stack, null, frames, dataEpoch);
         }
 
         private void EnsureSession(DateTime now)
@@ -1746,6 +1798,7 @@ namespace HintDotSdk.Core
             errors.Reset();
             warnings.Reset();
             logs.Reset();
+            lastRepeats = now;
             frameStats.Reset();
             memoryStats.Reset();
             savedPeakMb = 0;
@@ -1801,6 +1854,7 @@ namespace HintDotSdk.Core
                 return;
             }
 
+            QueueRepeats(ended.Id, host.Clock.UtcNow);
             AddMeasures(ended);
             gameStart = null;
             Emit("session_end", SessionEndProps(ended, at, reason), at, ended.Id, ended.NextSeq);

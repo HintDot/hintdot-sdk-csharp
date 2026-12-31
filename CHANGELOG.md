@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.9
 
 - **How often an error came:** an error, a warning or a log line is still sent once per session, and what comes again is
   counted. While it goes on, once a minute, when the player steps away and before `session_end`, an `error_repeat` event

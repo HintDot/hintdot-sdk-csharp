@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-rc.9
+
+- **How often an error came:** an error, a warning or a log line is still sent once per session, and what comes again is
+  counted. While it goes on, once a minute, when the player steps away and before `session_end`, an `error_repeat` event
+  carries the first one's `error_event_id` and the session's total in `repeats`. Repeats of a sent error count also past
+  the 50 distinct ones. `ErrorFilter.Admit` and `AdmitLogged` have new overloads that take the time and return a
+  `ReportedError`, null for one that is not sent. The previous signatures work as before.
+
 ## 0.1.0-rc.8
 
 - **Why the system closed the game:** with `HintDotHost.ProcessId` and `RecentExits`, Android's records of ended runs,

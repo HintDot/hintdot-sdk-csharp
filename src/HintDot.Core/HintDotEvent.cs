@@ -91,6 +91,15 @@ namespace HintDotSdk.Core
         /// </summary>
         public string Text;
 
+        /// <summary>
+        /// The <see cref="EventId"/> of the error that came again, for a <see cref="HintDotClient.ErrorRepeatEvent"/> only.
+        /// <c>null</c> for every other event, and then neither it nor <see cref="Repeats"/> is sent.
+        /// </summary>
+        public string ErrorEventId;
+
+        /// <summary>How many times that error came after the first, in the whole session so far.</summary>
+        public long Repeats;
+
         /// <summary>The event as one line of JSON, without a line break.</summary>
         public string ToJson()
         {
@@ -186,6 +195,13 @@ namespace HintDotSdk.Core
             {
                 text.Append(",\"text\":");
                 JsonWriter.AppendString(text, Text);
+            }
+
+            if (ErrorEventId != null)
+            {
+                text.Append(",\"error_event_id\":");
+                JsonWriter.AppendString(text, ErrorEventId);
+                text.Append(",\"repeats\":").Append(Repeats.ToString(CultureInfo.InvariantCulture));
             }
 
             text.Append('}');
